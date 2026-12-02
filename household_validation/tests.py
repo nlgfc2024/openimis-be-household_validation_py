@@ -39,6 +39,7 @@ from household_validation.apps import (
 )
 from household_validation.excel import (
     EXCEL_COLUMNS,
+    EXCEL_COLUMN_LABELS,
     EXTRA_COLUMN_OPTIONS_SHEET,
     EXTRA_COLUMNS_INSERT_AFTER,
     HOUSEHOLD_ROW_COLORS,
@@ -2117,7 +2118,13 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
         workbook = load_workbook(BytesIO(content))
         worksheet = workbook[VALIDATION_LIST_SHEET]
         headers = [cell.value for cell in worksheet[1]]
-        self.assertEqual(headers, EXCEL_COLUMNS)
+        self.assertEqual(
+            headers,
+            [
+                "household_classification" if column == "household_wealth_quintile" else column
+                for column in EXCEL_COLUMNS
+            ],
+        )
         self.assertNotIn(EXTRA_COLUMN_OPTIONS_SHEET, workbook.sheetnames)
         self.assertEqual(worksheet.max_row, 3)
         self.assertTrue(worksheet.protection.sheet)
@@ -2134,10 +2141,14 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
             self.assertNotIn("#REF!", cell.value)
         self.assertEqual(
             self._value(worksheet, "participant_status"),
-            '=IF(OR(UPPER(TRIM(P2&""))="YES",UPPER(TRIM(P2&""))="Y",'
-            'UPPER(TRIM(P2&""))="TRUE",UPPER(TRIM(P2&""))="1",'
-            'UPPER(TRIM(P2&""))="NO",UPPER(TRIM(P2&""))="N",'
-            'UPPER(TRIM(P2&""))="FALSE",UPPER(TRIM(P2&""))="0"),"VERIFIED","NOT_VERIFIED")',
+            f'=IF(OR(UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="YES",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="Y",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="TRUE",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="1",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="NO",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="N",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="FALSE",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="0"),"VERIFIED","NOT_VERIFIED")',
         )
         worker_col = self._cell(worksheet, "primary_worker").column_letter
         self.assertIn(f"${worker_col}$2:${worker_col}$3", self._value(worksheet, "household_status"))
@@ -2222,7 +2233,10 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
                     self._selection_result(), "batch-1", additional_columns=extra_columns,
                 ).export_workbook()
                 headers = [cell.value for cell in workbook[VALIDATION_LIST_SHEET][1]]
-                self.assertEqual(headers, _all_columns(extra_columns))
+                self.assertEqual(
+                    headers,
+                    [EXCEL_COLUMN_LABELS.get(column, column) for column in _all_columns(extra_columns)],
+                )
                 self.assertEqual(
                     EXTRA_COLUMN_OPTIONS_SHEET in workbook.sheetnames,
                     any(col["type"] == "select" for col in extra_columns),
@@ -2321,7 +2335,7 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
 
         self.assertEqual(
             [worksheet.cell(row=1, column=index).value for index in range(1, len(EXCEL_COLUMNS) + 1)],
-            EXCEL_COLUMNS,
+            [EXCEL_COLUMN_LABELS.get(column, column) for column in EXCEL_COLUMNS],
         )
         self.assertIn("primary_worker", EXCEL_COLUMNS)
         self.assertNotIn("verified", EXCEL_COLUMNS)
@@ -2330,13 +2344,16 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
         self.assertNotIn("current_recipient_type", EXCEL_COLUMNS)
         form_number_index = EXCEL_COLUMNS.index("form_number")
         self.assertEqual(
-            EXCEL_COLUMNS[form_number_index:form_number_index + 6],
+            EXCEL_COLUMNS[form_number_index:form_number_index + 9],
             [
                 "form_number",
                 "member_name",
                 "relationship",
                 "member_dob",
                 "national_id",
+                "kyc_account_number",
+                "kyc_account_name",
+                "kyc_bank",
                 "primary_worker",
             ],
         )
@@ -2843,7 +2860,10 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
 
     def _cell(self, worksheet, column_name, row_number=2):
         headers = [cell.value for cell in worksheet[1]]
-        return worksheet.cell(row_number, headers.index(column_name) + 1)
+        return worksheet.cell(
+            row_number,
+            headers.index(EXCEL_COLUMN_LABELS.get(column_name, column_name)) + 1,
+        )
 
     def _value(self, worksheet, column_name, row_number=2):
         return self._cell(worksheet, column_name, row_number).value

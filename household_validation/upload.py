@@ -10,6 +10,7 @@ from openpyxl import load_workbook
 
 from household_validation.excel import (
     EXCEL_COLUMNS,
+    EXCEL_COLUMN_LABELS,
     PROJECT_OPTIONS_SHEET,
     PROJECT_OPTIONS_HEADERS,
 )
@@ -37,6 +38,11 @@ OPTIONAL_UPLOAD_COLUMNS = {
     "marital_status",
     "disability",
     "pmt_score",
+    # KYC is optional at field-validation time. Supplied values are extracted
+    # after validation and sent to its own approval workflow.
+    "kyc_account_number",
+    "kyc_account_name",
+    "kyc_bank",
 }
 REQUIRED_UPLOAD_COLUMNS = tuple(
     column for column in EXCEL_COLUMNS if column not in OPTIONAL_UPLOAD_COLUMNS
@@ -285,6 +291,10 @@ def _read_headers(worksheet, extra_columns):
         return " ".join(value.replace("_", " ").split()).casefold()
 
     canonical = {normalize(column): column for column in EXCEL_COLUMNS}
+    canonical.update({
+        normalize(label): column
+        for column, label in EXCEL_COLUMN_LABELS.items()
+    })
     for column_name in extra_columns.values():
         canonical[normalize(column_name)] = column_name
     for alias, key in LEGACY_COLUMN_ALIASES.items():
