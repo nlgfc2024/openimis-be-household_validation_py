@@ -302,15 +302,27 @@ class GenerateHouseholdValidationListMutation(graphene.Mutation):
                     evidence, info.context.user, batch_size=500
                 )
 
-            workbook_bytes = ExcelValidationListExporter(
-                selection_result,
-                batch_id=batch.id,
-                projects=projects,
-                additional_columns=service.export_columns or [],
-                require_primary_worker_national_id=bool(
-                    resolved_rule.get("require_primary_worker_national_id")
-                ),
-            ).export_bytes()
+        payment_providers = []
+        try:
+            from payroll.models import PaymentProvider
+            payment_providers = PaymentProvider.objects.filter(
+                is_deleted=False, is_active=True,
+            ).order_by("name")
+        except (ImportError, LookupError):
+            # Household validation remains usable in deployments without the
+            # payroll provider catalogue; Bank then stays a free text field.
+            pass
+
+        workbook_bytes = ExcelValidationListExporter(
+            selection_result,
+            batch_id=batch.id,
+            projects=projects,
+            additional_columns=service.export_columns or [],
+            require_primary_worker_national_id=bool(
+                resolved_rule.get("require_primary_worker_national_id")
+            ),
+            payment_providers=payment_providers,
+        ).export_bytes()
         file_name = f"household_validation_{batch.id}.xlsx"
         return HouseholdValidationGenerateResultGQLType(
             batch_id=batch.id,

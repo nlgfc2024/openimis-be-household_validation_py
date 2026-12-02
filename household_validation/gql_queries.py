@@ -137,6 +137,7 @@ class HouseholdValidationPreviewRowGQLType(graphene.ObjectType):
     wealth_quintile = graphene.String()
     last_verified_date = graphene.Date()
     validation_status = graphene.String()
+    kyc_status = graphene.String()
     prospective_projects = graphene.List(graphene.String)
 
 

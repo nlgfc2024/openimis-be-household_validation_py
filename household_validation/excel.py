@@ -52,6 +52,11 @@ EXCEL_COLUMNS = [
     "relationship",
     "member_dob",
     "national_id",
+    # Captured by field staff in this workbook, but deliberately submitted
+    # through the protected KYC workflow rather than applied by validation.
+    "kyc_account_number",
+    "kyc_account_name",
+    "kyc_bank",
     "primary_worker",
     "member_gender",
     "member_age",
@@ -67,12 +72,22 @@ EXCEL_COLUMNS = [
     HOUSEHOLD_STATUS_COLUMN,
 ]
 
+# Keep the persisted/import key stable while presenting the requested name to
+# field staff in the validation workbook.
+EXCEL_COLUMN_LABELS = {
+    "household_wealth_quintile": "household_classification",
+}
+
 PROJECT_OPTIONS_SHEET = "Project Options"
 PROJECT_OPTIONS_HEADERS = ["project_id", "project", "project_label"]
 EMPTY_DROPDOWN_RANGE = f"'{PROJECT_OPTIONS_SHEET}'!$D$2"
+KYC_PROVIDER_OPTIONS_SHEET = "KYC Provider Options"
 
 EDITABLE_COLUMNS = {
     "national_id",
+    "kyc_account_number",
+    "kyc_account_name",
+    "kyc_bank",
     "primary_worker",
     "project",
     "validation_notes",
@@ -81,6 +96,9 @@ EDITABLE_COLUMNS = {
 TEXT_COLUMNS = {
     "form_number",
     "national_id",
+    "kyc_account_number",
+    "kyc_account_name",
+    "kyc_bank",
 }
 
 PRIMARY_WORKER_REJECTION_CODE = "MULTIPLE_PRIMARY_WORKERS"
@@ -202,12 +220,14 @@ class ExcelValidationListExporter:
         projects=None,
         additional_columns=None,
         require_primary_worker_national_id=False,
+        payment_providers=None,
     ):
         self.selection_result = selection_result
         self.batch_id = batch_id
         self.projects = projects or []
         self.additional_columns = additional_columns or []
         self.require_primary_worker_national_id = require_primary_worker_national_id
+        self.payment_providers = payment_providers or []
         self._column_by_key = {col["key"]: col for col in self.additional_columns}
         insert_at = EXCEL_COLUMNS.index(EXTRA_COLUMNS_INSERT_AFTER) + 1
         self.columns = (
@@ -233,6 +253,7 @@ class ExcelValidationListExporter:
         self._write_rows(worksheet)
         self._write_status_formulas(worksheet)
         project_options_worksheet = self._write_project_options(workbook)
+        self._write_kyc_provider_options(workbook)
         extra_options_worksheet, primary_worker_col_index = self._write_extra_column_options(workbook)
         if extra_options_worksheet is not None:
             self._write_primary_worker_options(extra_options_worksheet, primary_worker_col_index)
@@ -265,7 +286,11 @@ class ExcelValidationListExporter:
     def _write_header(self, worksheet):
         header_fill = PatternFill("solid", fgColor="D9EAD3")
         for column_number, title in enumerate(self.columns, start=1):
-            cell = worksheet.cell(row=1, column=column_number, value=title)
+            cell = worksheet.cell(
+                row=1,
+                column=column_number,
+                value=EXCEL_COLUMN_LABELS.get(title, title),
+            )
             cell.font = Font(bold=True)
             cell.fill = header_fill
             cell.protection = Protection(locked=True)
@@ -316,6 +341,26 @@ class ExcelValidationListExporter:
         worksheet.cell(row=1, column=4, value="unavailable")
         worksheet.cell(row=2, column=4, value='=""')
         worksheet.sheet_state = "hidden"
+        return worksheet
+
+    def _write_kyc_provider_options(self, workbook):
+        """Provide active payment providers as the Bank dropdown source."""
+        if not self.payment_providers:
+            self._kyc_provider_range = None
+            return None
+        worksheet = workbook.create_sheet(KYC_PROVIDER_OPTIONS_SHEET)
+        worksheet.cell(row=1, column=1, value="bank")
+        names = sorted({
+            str(getattr(provider, "name", provider)).strip()
+            for provider in self.payment_providers
+            if str(getattr(provider, "name", provider)).strip()
+        })
+        for row_number, name in enumerate(names, start=2):
+            worksheet.cell(row=row_number, column=1, value=name)
+        worksheet.sheet_state = "hidden"
+        self._kyc_provider_range = (
+            f"'{KYC_PROVIDER_OPTIONS_SHEET}'!$A$2:$A${len(names) + 1}"
+        )
         return worksheet
 
     def _write_status_formulas(self, worksheet):
@@ -413,6 +458,9 @@ class ExcelValidationListExporter:
             "member_uuid": str(member.id),
             "member_name": self._member_name(individual),
             "national_id": self._national_id(individual),
+            "kyc_account_number": None,
+            "kyc_account_name": None,
+            "kyc_bank": None,
             "member_gender": member.gender,
             "member_dob": member.dob,
             "member_age": member.age,
@@ -490,6 +538,21 @@ class ExcelValidationListExporter:
                     font=Font(color="FF9C0006"),
                 ),
             )
+
+        if self._kyc_provider_range:
+            bank_col = self._column_letter("kyc_bank")
+            bank_validation = DataValidation(
+                type="list",
+                formula1=self._kyc_provider_range,
+                allow_blank=True,
+                showDropDown=False,
+                showErrorMessage=True,
+                errorStyle="stop",
+                errorTitle="Select a payment provider",
+                error="Select a bank or mobile-money provider from the list.",
+            )
+            worksheet.add_data_validation(bank_validation)
+            bank_validation.add(f"{bank_col}2:{bank_col}{max_row}")
 
         project_count = len([project for project in self.projects if self._project_name(project)])
         if project_count:
