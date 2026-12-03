@@ -2,12 +2,15 @@ import base64
 
 import graphene
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import transaction
 from django.utils import timezone
 
 from household_validation.apps import HouseholdValidationConfig
+from household_validation.benefit_plan_access import access_control_enabled
 from household_validation.excel import ExcelValidationListExporter
 from household_validation.gql_permissions import require_permissions
-from household_validation.models import HouseholdValidationBatch
+from household_validation.household_batches import issued_batch_identifier
+from household_validation.models import HouseholdValidationBatch, HouseholdValidationBatchRow
 from household_validation.individual_lists import IndividualValidationListService
 from household_validation.individual_upload import IndividualValidationUploadService
 from household_validation.selection import (
@@ -214,7 +217,7 @@ class GenerateHouseholdValidationListMutation(graphene.Mutation):
             target_count=data.get("target_count"),
             benefit_plan_code=data.get("benefit_plan_code"),
         )
-        projects = HouseholdValidationProjectLookupService().list_projects(
+        projects = HouseholdValidationProjectLookupService(info.context.user).list_projects(
             location_id=(
                 data.get("village_id")
                 or data.get("ta_id")
@@ -233,6 +236,7 @@ class GenerateHouseholdValidationListMutation(graphene.Mutation):
             hotspot_id=data.get("hotspot_id"),
             hotspot_code=data.get("hotspot_code"),
             catchment_id=data.get("catchment_id"),
+            benefit_plan_id=getattr(service.benefit_plan, "pk", None),
         )
         resolved_rule = service.eligibility_rule or {}
         quota_config = resolved_rule.get("selection_strategy")
@@ -250,6 +254,7 @@ class GenerateHouseholdValidationListMutation(graphene.Mutation):
             }
         )
         batch = HouseholdValidationBatch(
+            benefit_plan=service.benefit_plan,
             district_id=data.get("district_id"),
             ta_id=data.get("ta_id"),
             village_id=data.get("village_id"),
@@ -267,22 +272,46 @@ class GenerateHouseholdValidationListMutation(graphene.Mutation):
                 "ta_codes": data.get("ta_codes") or [],
                 "gvh_codes": data.get("gvh_codes") or [],
                 "benefit_plan_code": data.get("benefit_plan_code"),
+                **(
+                    {"authorized_project_ids": [project.id for project in projects]}
+                    if access_control_enabled()
+                    else {}
+                ),
                 **quota_percentages,
                 "member_rows": len(selection_result.member_rows),
                 **_json_safe(summary),
             },
         )
-        batch.save(user=info.context.user)
+        with transaction.atomic():
+            batch.save(user=info.context.user)
+            if access_control_enabled():
+                evidence = []
+                for row_number, selected_member in enumerate(
+                    selection_result.member_rows, start=2
+                ):
+                    member = selected_member.member.source
+                    evidence.append({
+                        "batch_id": batch.pk,
+                        "group_id": selected_member.household.id,
+                        "group_individual_id": getattr(member, "pk", None),
+                        "individual_id": selected_member.member.id,
+                        "row_number": row_number,
+                        "raw_row": {},
+                        "json_ext": {"kind": "HOUSEHOLD_SELECTION"},
+                    })
+                HouseholdValidationBatchRow.bulk_save(
+                    evidence, info.context.user, batch_size=500
+                )
 
-        workbook_bytes = ExcelValidationListExporter(
-            selection_result,
-            batch_id=batch.id,
-            projects=projects,
-            additional_columns=service.export_columns or [],
-            require_primary_worker_national_id=bool(
-                resolved_rule.get("require_primary_worker_national_id")
-            ),
-        ).export_bytes()
+            workbook_bytes = ExcelValidationListExporter(
+                selection_result,
+                batch_id=issued_batch_identifier(batch.id) if access_control_enabled() else batch.id,
+                projects=projects,
+                additional_columns=service.export_columns or [],
+                require_primary_worker_national_id=bool(
+                    resolved_rule.get("require_primary_worker_national_id")
+                ),
+            ).export_bytes()
         file_name = f"household_validation_{batch.id}.xlsx"
         return HouseholdValidationGenerateResultGQLType(
             batch_id=batch.id,

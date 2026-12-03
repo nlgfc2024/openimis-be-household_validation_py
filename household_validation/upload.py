@@ -8,6 +8,7 @@ from io import StringIO
 from django.core.exceptions import ValidationError
 from openpyxl import load_workbook
 
+from household_validation.benefit_plan_access import access_control_enabled
 from household_validation.excel import (
     EXCEL_COLUMNS,
     PROJECT_OPTIONS_SHEET,
@@ -143,7 +144,7 @@ def _column_registry(benefit_plan_code=None):
     if benefit_plan_code is not None:
         # PWP generation omits the code; use the same default columns as export.
         columns = resolve_programme_columns(benefit_plan_code)
-        if benefit_plan_code and not columns:
+        if benefit_plan_code and not columns and not access_control_enabled():
             raise ValidationError(
                 f"No household upload column configuration for issued benefit plan code '{benefit_plan_code}'."
             )
@@ -161,7 +162,7 @@ def _column_registry(benefit_plan_code=None):
     return {col["key"]: col for col in overridden}
 
 
-def parse_validation_workbook(file_or_bytes):
+def parse_validation_workbook(file_or_bytes, user=None):
     workbook = load_workbook(_to_bytes_io(file_or_bytes), data_only=True)
     errors = []
     if VALIDATION_LIST_SHEET not in workbook.sheetnames:
@@ -180,10 +181,12 @@ def parse_validation_workbook(file_or_bytes):
             errors=[f"Missing required columns: {', '.join(missing_columns)}"]
         )
 
-    _, batch = resolve_household_batch(
-        worksheet.cell(row=number, column=headers["batch_id"]).value
-        for number in range(2, worksheet.max_row + 1)
+    batch_ids = (
+        cells[headers["batch_id"] - 1]
+        for cells in worksheet.iter_rows(min_row=2, values_only=True)
+        if any(value not in (None, "") for value in cells)
     )
+    _, batch = resolve_household_batch(batch_ids, user=user)
     metadata = (batch.json_ext or {}) if batch and batch.generated_at else {}
     if "benefit_plan_code" in metadata:
         column_registry = _column_registry(metadata["benefit_plan_code"] or "")

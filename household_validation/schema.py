@@ -47,6 +47,7 @@ from household_validation.services import (
     HouseholdValidationProjectLookupService,
     build_validation_error_report,
 )
+from household_validation.benefit_plan_access import access_control_enabled, filter_batches, require_batch_access
 from household_validation.verification import NOT_VERIFIED
 
 VALIDATION_FILTER_ARG_NAMES = {
@@ -202,7 +203,7 @@ class Query(graphene.ObjectType):
         Query._check_permissions(
             info.context.user, HouseholdValidationConfig.gql_query_household_validation_rule_perms,
         )
-        return configured_programmes()
+        return configured_programmes(info.context.user)
 
     def resolve_individual_validation_candidates(parent, info, first=20, offset=0, **kwargs):
         Query._check_permissions(
@@ -252,7 +253,7 @@ class Query(graphene.ObjectType):
             info.context.user,
             HouseholdValidationConfig.gql_query_household_validation_rule_perms,
         )
-        projects = HouseholdValidationProjectLookupService().list_projects(
+        projects = HouseholdValidationProjectLookupService(info.context.user).list_projects(
             location_id=kwargs.get("location_id"),
             location_code=kwargs.get("location_code"),
             hotspot_id=kwargs.get("hotspot_id"),
@@ -270,6 +271,7 @@ class Query(graphene.ObjectType):
             HouseholdValidationConfig.gql_query_household_validation_history_perms,
         )
         queryset = HouseholdValidationBatch.objects.filter(household_batch_scope(), is_deleted=False)
+        queryset = filter_batches(queryset, info.context.user)
         if kwargs.get("status"):
             queryset = queryset.filter(status=kwargs["status"])
         batches = list(queryset.order_by("-date_created"))
@@ -283,10 +285,17 @@ class Query(graphene.ObjectType):
             info.context.user,
             HouseholdValidationConfig.gql_query_household_validation_history_perms,
         )
+        if access_control_enabled():
+            Query._require_household_batch(kwargs["batch_id"], info.context.user)
         queryset = HouseholdValidationBatchRow.objects.filter(
             batch_id=kwargs["batch_id"],
             is_deleted=False,
-        ).filter(household_batch_scope("batch__"))
+        ).filter(household_batch_scope("batch__")).filter(
+            Q(json_ext__kind__isnull=True) | ~Q(json_ext__kind="HOUSEHOLD_SELECTION")
+        )
+        queryset = filter_batches(
+            queryset, info.context.user, field_name="batch__benefit_plan_id"
+        )
         if kwargs.get("status"):
             queryset = queryset.filter(status=kwargs["status"])
         rows = list(queryset.order_by("row_number"))
@@ -300,20 +309,22 @@ class Query(graphene.ObjectType):
             info.context.user,
             HouseholdValidationConfig.gql_mutation_upload_household_validation_list_perms,
         )
+        if access_control_enabled():
+            Query._require_household_batch(kwargs["batch_id"], info.context.user)
         rejected_scope = (
             Q(status__in=(HouseholdValidationBatchRow.Status.REJECTED, HouseholdValidationBatchRow.Status.ERROR))
             | Q(json_ext__household_status=NOT_VERIFIED)
             | Q(json_ext__participant_status=NOT_VERIFIED)
         )
-        rows = list(
-            HouseholdValidationBatchRow.objects.filter(
-                batch_id=kwargs["batch_id"],
-                upload_attempt_id=kwargs["upload_attempt_id"],
-                is_deleted=False,
-            ).filter(
-                rejected_scope & household_batch_scope("batch__"),
-            ).order_by("row_number")
+        queryset = HouseholdValidationBatchRow.objects.filter(
+            batch_id=kwargs["batch_id"],
+            upload_attempt_id=kwargs["upload_attempt_id"],
+            is_deleted=False,
+        ).filter(rejected_scope & household_batch_scope("batch__"))
+        queryset = filter_batches(
+            queryset, info.context.user, field_name="batch__benefit_plan_id"
         )
+        rows = list(queryset.order_by("row_number"))
         report, _ = build_rejected_households_workbook_bytes(rows)
         return HouseholdValidationBatchRowsGQLType(
             rows=rows,
@@ -330,11 +341,11 @@ class Query(graphene.ObjectType):
             info.context.user,
             HouseholdValidationConfig.gql_query_household_validation_error_report_perms,
         )
-        batch = HouseholdValidationBatch.objects.get(
-            household_batch_scope(),
-            id=kwargs["batch_id"],
-            is_deleted=False,
+        batch = Query._require_household_batch(
+            kwargs["batch_id"], info.context.user
         )
+        if not batch or batch.is_deleted:
+            raise HouseholdValidationBatch.DoesNotExist
         error_rows = [
             row
             for row in batch.rows.filter(
@@ -354,6 +365,13 @@ class Query(graphene.ObjectType):
     @staticmethod
     def _check_permissions(user, perms):
         require_permissions(user, perms, error_class=PermissionDenied)
+
+    @staticmethod
+    def _require_household_batch(batch_id, user):
+        batch = HouseholdValidationBatch.objects.filter(
+            household_batch_scope(), id=batch_id, is_deleted=False
+        ).first()
+        return require_batch_access(batch, user)
 
     @staticmethod
     def _selection_filters(kwargs):

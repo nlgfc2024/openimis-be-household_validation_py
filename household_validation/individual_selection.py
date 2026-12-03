@@ -8,6 +8,7 @@ from individual.data_source import DEFAULT_DATA_SOURCE, data_source_q
 from individual.models import GroupIndividual, Individual
 
 from household_validation.geography import ValidationGeographyMixin
+from household_validation.benefit_plan_access import resolve_benefit_plan
 from household_validation.programmes import INDIVIDUAL, json_ext_requirement_q, resolve_programme_rule
 from household_validation.verification import INDIVIDUAL_DECISIONS
 
@@ -31,6 +32,7 @@ class EligibleIndividualSelectionService(ValidationGeographyMixin):
         rule = resolve_programme_rule(benefit_plan_code)
         if rule.get("subject") != INDIVIDUAL:
             raise ValidationError("Individual selection requires an INDIVIDUAL programme.")
+        resolve_benefit_plan(benefit_plan_code, self.user)
         queryset = Individual.get_queryset(Individual.objects.filter(is_deleted=False), self.user)
         # Use the same source-key and legacy untagged-record semantics as enrolment.
         queryset = queryset.filter(data_source_q(rule.get("data_source", DEFAULT_DATA_SOURCE)))

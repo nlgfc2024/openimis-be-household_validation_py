@@ -14,6 +14,7 @@ from individual.data_source import DEFAULT_DATA_SOURCE, data_source_q, record_da
 from individual.models import GroupIndividual, Individual
 
 from household_validation.apps import HouseholdValidationConfig
+from household_validation.benefit_plan_access import access_control_enabled, filter_batches, require_batch_access
 from household_validation.gql_permissions import require_permissions
 from household_validation.individual_lists import _json_snapshot
 from household_validation.individual_selection import EligibleIndividualSelectionService
@@ -53,6 +54,7 @@ class IndividualValidationUploadService:
             is_deleted=False, generated_at__isnull=False,
             json_ext__subject="INDIVIDUAL", json_ext__selection_storage=SELECTION_STORAGE,
         )
+        batches = filter_batches(batches, self.user)
         if not getattr(self.user, "is_imis_admin", False):
             visible = Individual.get_queryset(Individual.objects.filter(is_deleted=False), self.user)
             visible_rows = HouseholdValidationBatchRow.objects.filter(
@@ -88,6 +90,7 @@ class IndividualValidationUploadService:
             raise ValidationError("Unknown individual validation batch.") from exc
         if not is_individual_list(batch):
             raise ValidationError("Batch is not a generated individual list.")
+        require_batch_access(batch, self.user)
         selected = {str(pk) for pk in selected_individual_ids(batch)}
         existing = {str(pk) for pk in Individual.objects.filter(pk__in=selected).values_list("pk", flat=True)}
         scoped = Individual.get_queryset(Individual.objects.filter(pk__in=selected, is_deleted=False), self.user)
@@ -141,6 +144,10 @@ class IndividualValidationUploadService:
                     for_update=not dry_run,
                 )
                 parsed = parse_individual_validation_workbook(workbook, batch)
+                if access_control_enabled() and (
+                    parsed.errors or any(row.individual_id not in selected for row in parsed.rows)
+                ):
+                    raise ValidationError("Workbook does not match the issued individual validation list.")
                 geography = {key: value for key, value in batch.json_ext["filters"].items()
                              if key not in ("exclude_validated", "target_count")}
                 source = batch.json_ext["rule"].get("data_source", DEFAULT_DATA_SOURCE)
