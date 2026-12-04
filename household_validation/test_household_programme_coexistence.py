@@ -6,9 +6,17 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import graphene
+from django.db import connection
 from django.test import TestCase, tag
+from django.test.utils import CaptureQueriesContext
 
-from individual.models import Group, GroupIndividual, Individual
+from individual.models import (
+    Group,
+    GroupIndividual,
+    Individual,
+    IndividualDataSource,
+    IndividualDataSourceUpload,
+)
 
 from household_validation import test_individual_workbook as fixtures
 from household_validation import tests as household_fixtures
@@ -16,6 +24,7 @@ from household_validation.apps import DEFAULT_CONFIG, HouseholdValidationConfig
 from household_validation.individual_lists import IndividualValidationListService
 from household_validation.individual_selection import EligibleIndividualSelectionService
 from household_validation.models import HouseholdValidationBatch, HouseholdValidationBatchRow
+from household_validation.services import EligibleHouseholdSelectionService
 from household_validation.schema import Mutation, Query
 from household_validation.upload import VALIDATION_LIST_SHEET, parse_validation_workbook
 
@@ -152,6 +161,48 @@ class HouseholdProgrammeCoexistenceTests(TestCase):
 
     def test_pwp_round_trip_without_benefit_plan_code_with_individual_programme_enabled(self):
         self.round_trip()
+
+    def test_pwp_default_validation_workbook_includes_kyc_when_opted_in(self):
+        setting = patch.object(HouseholdValidationConfig, "kyc_workbook_programmes", ["PWP"])
+        setting.start()
+        self.addCleanup(setting.stop)
+
+        generated, _workbook, headers = self.generate_workbook()
+
+        batch = HouseholdValidationBatch.objects.get(pk=generated["batchId"])
+        self.assertIsNone(batch.json_ext["benefit_plan_code"])
+        for key in ("kyc_account_number", "kyc_account_name", "kyc_bank"):
+            self.assertIn(key, headers)
+
+    def test_kyc_statuses_are_resolved_in_one_query_for_multiple_households(self):
+        second_group = Group(code="COEX-HH-STATUS", location=self.village)
+        second_group.save(user=self.actor)
+        upload = IndividualDataSourceUpload(
+            source_name="KYC status query test",
+            source_type="CSV",
+            status=IndividualDataSourceUpload.Status.SUCCESS,
+        )
+        upload.save(user=self.actor)
+        source = IndividualDataSource(
+            individual=self.person,
+            upload=upload,
+            validations={},
+            json_ext={"household_id": str(self.group.pk)},
+        )
+        source.save(user=self.actor)
+
+        with CaptureQueriesContext(connection) as queries:
+            statuses = EligibleHouseholdSelectionService._kyc_statuses(
+                [self.group.pk, second_group.pk],
+            )
+
+        select_queries = [
+            query for query in queries
+            if query["sql"].lstrip().upper().startswith("SELECT")
+        ]
+        self.assertEqual(len(select_queries), 1)
+        self.assertEqual(statuses[str(self.group.pk)], "APPROVED")
+        self.assertEqual(statuses[str(second_group.pk)], "NOT_STARTED")
 
     def test_pwp_round_trip_with_empty_benefit_plan_code_with_individual_programme_enabled(self):
         self.round_trip("")

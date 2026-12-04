@@ -273,13 +273,14 @@ The first `targetCount` eligible households are selected.
 
 ## Configuration
 
-The module exposes four primary configuration sections:
+The module exposes five primary configuration sections:
 
 ```text
 program_eligibility_rules
 program_specific_export_columns
 individual_workbook_fields
 export_column_options_overrides
+kyc_workbook_programmes
 ```
 
 These values are stored in the module's `ModuleConfiguration`.
@@ -287,6 +288,19 @@ These values are stored in the module's `ModuleConfiguration`.
 The configuration remains backend-owned. The permission-checked
 `validationProgrammes` query exposes programme codes, resolved subjects,
 effective export columns and the individual decision contract to the frontend.
+
+`kyc_workbook_programmes` is an optional list of programme codes whose
+household validation workbooks include KYC fields. It is empty by default.
+Set it in the module configuration to enable capture for specific programmes:
+
+```json
+{
+  "kyc_workbook_programmes": ["PWP"]
+}
+```
+
+KYC details are submitted through the existing protected approval workflow and
+are never applied by the validation upload itself.
 
 ---
 

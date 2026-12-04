@@ -221,6 +221,7 @@ class ExcelValidationListExporter:
         additional_columns=None,
         require_primary_worker_national_id=False,
         payment_providers=None,
+        kyc_enabled=False,
     ):
         self.selection_result = selection_result
         self.batch_id = batch_id
@@ -228,14 +229,16 @@ class ExcelValidationListExporter:
         self.additional_columns = additional_columns or []
         self.require_primary_worker_national_id = require_primary_worker_national_id
         self.payment_providers = payment_providers or []
+        self.kyc_enabled = kyc_enabled
         self._column_by_key = {col["key"]: col for col in self.additional_columns}
-        insert_at = EXCEL_COLUMNS.index(EXTRA_COLUMNS_INSERT_AFTER) + 1
+        base_columns = [column for column in EXCEL_COLUMNS if self.kyc_enabled or not column.startswith("kyc_")]
+        insert_at = base_columns.index(EXTRA_COLUMNS_INSERT_AFTER) + 1
         self.columns = (
-            EXCEL_COLUMNS[:insert_at]
+            base_columns[:insert_at]
             + [col["column_name"] for col in self.additional_columns]
-            + EXCEL_COLUMNS[insert_at:]
+            + base_columns[insert_at:]
         )
-        self._editable_columns = EDITABLE_COLUMNS | {
+        self._editable_columns = ({column for column in EDITABLE_COLUMNS if self.kyc_enabled or not column.startswith("kyc_")}) | {
             col["column_name"] for col in self.additional_columns
         }
         self._select_ranges = {}
