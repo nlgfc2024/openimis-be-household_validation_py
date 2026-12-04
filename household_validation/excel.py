@@ -1,6 +1,6 @@
 from io import BytesIO
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Font, PatternFill, Protection
 from openpyxl.workbook.defined_name import DefinedName
@@ -210,6 +210,100 @@ def build_rejected_households_workbook_bytes(rows):
     output = BytesIO()
     workbook.save(output)
     return output.getvalue(), len(households)
+
+
+def build_upload_error_workbook_bytes(
+    validation_rows,
+    uploaded_rows,
+    errors_by_group,
+    unmapped_errors=None,
+):
+    validation_report, _ = build_rejected_households_workbook_bytes(validation_rows)
+    validation_sheet = load_workbook(
+        BytesIO(validation_report),
+        data_only=True,
+    ).active
+
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Errors"
+    headers = [
+        "form_number",
+        "household_id",
+        "workbook_row",
+        "member_name",
+        "relationship",
+        "primary_worker",
+        "national_id",
+        "kyc_account_number",
+        "kyc_account_name",
+        "kyc_bank",
+        "error_message",
+    ]
+    worksheet.append(headers)
+
+    for form_number, group_id, row_numbers, error_message in validation_sheet.iter_rows(
+        min_row=2,
+        values_only=True,
+    ):
+        worksheet.append([
+            form_number,
+            group_id,
+            row_numbers,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            error_message,
+        ])
+
+    for error_message in unmapped_errors or []:
+        worksheet.append([None, None, None, None, None, None, None, None, None, None, error_message])
+
+    for uploaded_row in uploaded_rows:
+        values = uploaded_row.values or {}
+        group_key = str(values.get("group_uuid") or "").strip()
+        messages = errors_by_group.get(group_key)
+        if not messages:
+            continue
+        worksheet.append([
+            values.get("form_number"),
+            group_key,
+            uploaded_row.row_number,
+            values.get("member_name"),
+            values.get("relationship"),
+            uploaded_row.primary_worker,
+            values.get("national_id"),
+            values.get("kyc_account_number"),
+            values.get("kyc_account_name"),
+            values.get("kyc_bank"),
+            "; ".join(dict.fromkeys(messages)),
+        ])
+        for cell in worksheet[worksheet.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+
+    for cell in worksheet[1]:
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill(fill_type="solid", fgColor="FCE4D6")
+    worksheet.freeze_panes = "A2"
+    worksheet.auto_filter.ref = worksheet.dimensions
+    for column_index, column_cells in enumerate(worksheet.columns, start=1):
+        max_length = max(
+            len(str(cell.value)) if cell.value is not None else 0
+            for cell in column_cells
+        )
+        worksheet.column_dimensions[get_column_letter(column_index)].width = min(
+            max(max_length + 2, 12),
+            60,
+        )
+
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
 
 
 class ExcelValidationListExporter:
@@ -541,6 +635,39 @@ class ExcelValidationListExporter:
                     font=Font(color="FF9C0006"),
                 ),
             )
+
+        if self.kyc_enabled:
+            national_id_col = self._column_letter("national_id")
+            account_number_col = self._column_letter("kyc_account_number")
+            same_identifier_formula = (
+                f'AND(LEN(TRIM(${national_id_col}2&""))>0,'
+                f'LEN(TRIM(${account_number_col}2&""))>0,'
+                f'UPPER(TRIM(${national_id_col}2&""))='
+                f'UPPER(TRIM(${account_number_col}2&"")))'
+            )
+            for column in (national_id_col, account_number_col):
+                worksheet.conditional_formatting.add(
+                    f"{column}2:{column}{max_row}",
+                    FormulaRule(
+                        formula=[same_identifier_formula],
+                        fill=PatternFill(fill_type="solid", fgColor="FFFFC7CE"),
+                        font=Font(color="FF9C0006"),
+                    ),
+                )
+            for column in (national_id_col, account_number_col):
+                duplicate_formula = (
+                    f'AND(LEN(TRIM(${column}2&""))>0,'
+                    f'SUMPRODUCT(--(UPPER(TRIM(${column}$2:${column}${max_row}&""))='
+                    f'UPPER(TRIM(${column}2&""))))>1)'
+                )
+                worksheet.conditional_formatting.add(
+                    f"{column}2:{column}{max_row}",
+                    FormulaRule(
+                        formula=[duplicate_formula],
+                        fill=PatternFill(fill_type="solid", fgColor="FFFFC7CE"),
+                        font=Font(color="FF9C0006"),
+                    ),
+                )
 
         if self._kyc_provider_range:
             bank_col = self._column_letter("kyc_bank")

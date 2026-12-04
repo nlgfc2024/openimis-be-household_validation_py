@@ -26,6 +26,7 @@ from household_validation.programmes import (
 )
 from household_validation.excel import (
     LOCATION_COLUMN_TYPES,
+    build_upload_error_workbook_bytes,
     is_primary_worker_rejection,
 )
 from household_validation.models import (
@@ -89,11 +90,15 @@ class HouseholdValidationUploadService:
         self._upload_attempt_id = None
         self._member_details_changed_group_ids = set()
         self._batch = None
+        self.upload_error_report_bytes = None
+        self._upload_error_messages_by_group = {}
 
     def upload(self, file_or_bytes, dry_run=False, source_file_name=None):
         self._group_cache = {}
         self._member_details_changed_group_ids = set()
         self._upload_attempt_id = None
+        self.upload_error_report_bytes = None
+        self._upload_error_messages_by_group = {}
         parsed = parse_validation_workbook(file_or_bytes, user=self.user)
         if dry_run:
             _, batch = resolve_household_batch(self._batch_ids(parsed), user=self.user)
@@ -322,6 +327,44 @@ class HouseholdValidationUploadService:
         totals["kyc_warnings"] = self._submit_workbook_kyc(
             batch, uploaded_rows, successful_rows_by_group,
         )
+        has_upload_errors = bool(
+            self._upload_error_messages_by_group
+            or any(totals.get(field) for field in (
+                "errors",
+                "participants_not_verified",
+                "participants_rejected",
+                "households_not_verified",
+                "households_rejected",
+                "households_with_multiple_primary_workers",
+            ))
+        )
+        if has_upload_errors:
+            try:
+                validation_rows = list(
+                    batch.rows.filter(is_deleted=False).order_by("row_number")
+                )
+                invalid_row_errors = {
+                    error
+                    for invalid_row in getattr(parsed, "invalid_rows", [])
+                    for error in invalid_row.errors
+                }
+                unmapped_errors = [
+                    error
+                    for error in getattr(parsed, "errors", [])
+                    if error not in invalid_row_errors
+                ]
+                self.upload_error_report_bytes = build_upload_error_workbook_bytes(
+                    validation_rows,
+                    uploaded_rows,
+                    self._upload_error_messages_by_group,
+                    unmapped_errors,
+                )
+            except Exception:
+                logger.exception("Could not generate the household validation error workbook")
+                totals["errors"] += 1
+                totals["error_messages"].append(
+                    "The error workbook could not be generated; validation was still saved.",
+                )
         return totals
 
     def _submit_workbook_kyc(self, batch, uploaded_rows, successful_rows_by_group):
@@ -341,6 +384,7 @@ class HouseholdValidationUploadService:
         warning_set = set()
         correction_groups = set()
         open_submission_groups = set()
+        self._upload_error_messages_by_group = {}
 
         def add_warning(group_key, message):
             rows = typed_rows_by_group.get(group_key, [])
@@ -356,6 +400,12 @@ class HouseholdValidationUploadService:
             if warning_key not in warning_set:
                 warning_set.add(warning_key)
                 warnings.append(warning)
+            group_messages = self._upload_error_messages_by_group.setdefault(
+                str(group_key),
+                [],
+            )
+            if message not in group_messages:
+                group_messages.append(message)
 
         def mark_for_correction(group_key, message):
             correction_groups.add(group_key)
@@ -397,6 +447,7 @@ class HouseholdValidationUploadService:
             from workflow.services import WorkflowService
 
             records = []
+            duplicate_candidates = {}
 
             for group_key, typed_rows in typed_rows_by_group.items():
                 rows = successful_rows_by_group.get(group_key, [])
@@ -435,10 +486,21 @@ class HouseholdValidationUploadService:
                     continue
 
                 national_id = self._normalize_national_id(values.get("national_id"))
+                duplicate_candidates[group_key] = {
+                    "national_id": national_id,
+                    "account_number": supplied["kyc_account_number"],
+                }
                 if any(not supplied[column] for column in kyc_columns) or not national_id:
                     mark_for_correction(
                         group_key,
                         "KYC details are incomplete; provide the National ID, account number, account name, and bank/provider.",
+                    )
+                    continue
+
+                if national_id.casefold() == supplied["kyc_account_number"].casefold():
+                    mark_for_correction(
+                        group_key,
+                        "National ID and account number must be different; KYC details were not submitted.",
                     )
                     continue
 
@@ -497,6 +559,31 @@ class HouseholdValidationUploadService:
                     )
                     continue
                 records.append(record)
+
+            duplicate_groups = set()
+            for field, label in (
+                ("national_id", "National ID"),
+                ("account_number", "Account number"),
+            ):
+                groups_by_value = {}
+                for group_key, candidate in duplicate_candidates.items():
+                    value = candidate[field]
+                    if value:
+                        groups_by_value.setdefault(value.casefold(), set()).add(group_key)
+                for group_keys in groups_by_value.values():
+                    if len(group_keys) < 2:
+                        continue
+                    for group_key in group_keys:
+                        duplicate_groups.add(group_key)
+                        mark_for_correction(
+                            group_key,
+                            f"{label} is duplicated across households in this workbook; "
+                            "KYC details were not submitted.",
+                        )
+            records = [
+                record for record in records
+                if record["household_id"] not in duplicate_groups
+            ]
 
             for group_key in correction_groups:
                 self._set_kyc_correction_status(group_key)
@@ -603,19 +690,46 @@ class HouseholdValidationUploadService:
     @staticmethod
     def _has_open_kyc_submission(group_key):
         try:
-            from individual.models import IndividualDataSource, IndividualDataSourceUpload
+            from django.contrib.contenttypes.models import ContentType
+            from django.db.models import CharField, Subquery
+            from django.db.models.functions import Cast
+            from individual.data_source import KYC_DETAILS_WORKFLOW_NAME
+            from individual.models import (
+                IndividualDataSource,
+                IndividualDataSourceUpload,
+                IndividualDataUploadRecords,
+            )
+            from tasks_management.models import Task
         except ImportError:
             return False
-        open_statuses = {
+
+        sources = IndividualDataSource.objects.filter(
+            is_deleted=False,
+            json_ext__household_id=str(group_key),
+        )
+        processing_statuses = {
             IndividualDataSourceUpload.Status.PENDING,
             IndividualDataSourceUpload.Status.TRIGGERED,
             IndividualDataSourceUpload.Status.IN_PROGRESS,
-            IndividualDataSourceUpload.Status.WAITING_FOR_VERIFICATION,
         }
-        return IndividualDataSource.objects.filter(
-            is_deleted=False,
-            json_ext__household_id=str(group_key),
-            upload__status__in=open_statuses,
+        if sources.filter(upload__status__in=processing_statuses).exists():
+            return True
+
+        pending_uploads = sources.filter(
+            upload__status=IndividualDataSourceUpload.Status.WAITING_FOR_VERIFICATION,
+        ).values("upload_id")
+        pending_upload_record_ids = (
+            IndividualDataUploadRecords.objects.filter(
+                workflow=KYC_DETAILS_WORKFLOW_NAME,
+                data_upload_id__in=Subquery(pending_uploads),
+            )
+            .annotate(id_as_text=Cast("id", output_field=CharField()))
+            .values("id_as_text")
+        )
+        return Task.objects.filter(
+            entity_type=ContentType.objects.get_for_model(IndividualDataUploadRecords),
+            entity_id__in=Subquery(pending_upload_record_ids),
+            status__in=(Task.Status.ACCEPTED, Task.Status.RECEIVED),
         ).exists()
 
     def _set_kyc_correction_status(self, group_key):

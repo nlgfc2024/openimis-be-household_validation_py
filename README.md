@@ -301,6 +301,14 @@ Set it in the module configuration to enable capture for specific programmes:
 
 KYC details are submitted through the existing protected approval workflow and
 are never applied by the validation upload itself.
+The workbook highlights identical National ID and account-number values, as
+well as duplicate National IDs or account numbers across household rows. KYC
+submission is blocked for affected records until those values are corrected.
+
+When an upload has validation or KYC errors, users with permission `958004`
+also receive one Excel error report containing affected household rows and
+error messages. The GraphQL upload result exposes this as `errorReportFileName`
+and `errorReportFileBase64`.
 
 ---
 
