@@ -9,7 +9,6 @@ from household_validation.apps import HouseholdValidationConfig
 from household_validation.benefit_plan_access import access_control_enabled
 from household_validation.excel import ExcelValidationListExporter
 from household_validation.gql_permissions import require_permissions
-from household_validation.household_batches import issued_batch_identifier
 from household_validation.models import HouseholdValidationBatch, HouseholdValidationBatchRow
 from household_validation.individual_lists import IndividualValidationListService
 from household_validation.individual_upload import IndividualValidationUploadService
@@ -305,7 +304,7 @@ class GenerateHouseholdValidationListMutation(graphene.Mutation):
 
             workbook_bytes = ExcelValidationListExporter(
                 selection_result,
-                batch_id=issued_batch_identifier(batch.id) if access_control_enabled() else batch.id,
+                batch_id=batch.id,
                 projects=projects,
                 additional_columns=service.export_columns or [],
                 require_primary_worker_national_id=bool(

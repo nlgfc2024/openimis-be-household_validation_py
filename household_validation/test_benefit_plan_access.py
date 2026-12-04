@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from django.apps import apps
 from django.core.exceptions import PermissionDenied
+from django.core.signing import Signer
 from django.db import connection
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -27,7 +28,6 @@ from household_validation.benefit_plan_access import (
 )
 from household_validation.apps import DEFAULT_CONFIG, HouseholdValidationConfig
 from household_validation.gql_mutations import GenerateHouseholdValidationListMutation
-from household_validation.household_batches import issued_batch_identifier
 from household_validation.individual_lists import IndividualValidationListService
 from household_validation.individual_upload import IndividualValidationUploadService
 from household_validation.models import HouseholdValidationBatch, HouseholdValidationBatchRow
@@ -178,7 +178,22 @@ class HouseholdValidationBenefitPlanAccessTests(TestCase):
     def test_feature_disabled_keeps_legacy_programmes_without_plan_rows(self):
         SocialProtectionConfig.enable_benefit_plan_access_control = False
         legacy_user = SimpleNamespace(is_anonymous=False)
+        service = EligibleHouseholdSelectionService(legacy_user)
+        self.assertEqual(
+            service._resolve_eligibility_rule(None),
+            DEFAULT_CONFIG["program_eligibility_rules"]["PWP"],
+        )
+        self.assertTrue(service._resolve_export_columns(None))
+        self.assertIsNone(resolve_benefit_plan(None, legacy_user))
         self.assertIsNone(resolve_benefit_plan("NOT-IN-DATABASE", legacy_user))
+
+    def test_enabled_access_control_requires_an_explicit_programme_code(self):
+        before = HouseholdValidationBatch.objects.count()
+        with self.assertRaisesMessage(
+            PermissionDenied, "A Benefit Plan programme is required."
+        ):
+            EligibleHouseholdSelectionService(self.user).preview()
+        self.assertEqual(HouseholdValidationBatch.objects.count(), before)
 
     @staticmethod
     def workbook(*rows):
@@ -200,7 +215,7 @@ class HouseholdValidationBenefitPlanAccessTests(TestCase):
             batch = self.batch(other, self.superuser)
             info = SimpleNamespace(context=SimpleNamespace(user=user))
             original_counts = (HouseholdValidationBatch.objects.count(), HouseholdValidationBatchRow.objects.count())
-            content = self.workbook({"batch_id": issued_batch_identifier(batch.pk)})
+            content = self.workbook({"batch_id": str(batch.pk)})
             with patch.object(type(user), "has_perms", side_effect=lambda perms: list(perms) != ["160006"]):
                 result = Query.resolve_household_validation_batches(None, info)
                 self.assertNotIn(batch, result.batches)
@@ -233,7 +248,7 @@ class HouseholdValidationBenefitPlanAccessTests(TestCase):
             json_ext={"kind": "HOUSEHOLD_SELECTION"},
         ).save(user=self.superuser)
         row = {
-            "batch_id": issued_batch_identifier(batch.pk), "group_uuid": str(group.pk), "member_uuid": str(member.pk),
+            "batch_id": str(batch.pk), "group_uuid": str(group.pk), "member_uuid": str(member.pk),
         }
         for content in (
             self.workbook({**row, "batch_id": str(uuid4())}),
@@ -248,6 +263,26 @@ class HouseholdValidationBenefitPlanAccessTests(TestCase):
         self.assertEqual(batch.rows.count(), 1)
         batch.refresh_from_db()
         self.assertIsNone(batch.uploaded_at)
+
+    def test_previously_signed_workbook_is_rejected_without_side_effects(self):
+        self.assign(self.user, self.upg)
+        batch = self.batch(self.upg)
+        signed_id = Signer(salt="household-validation-issued-batch").sign(
+            str(batch.pk)
+        )
+        content = self.workbook({"batch_id": signed_id})
+
+        before = (batch.rows.count(), batch.uploaded_at, batch.status)
+        for dry_run in (True, False):
+            with self.assertRaises(PermissionDenied):
+                HouseholdValidationUploadService(self.user).upload(
+                    content, dry_run=dry_run
+                )
+        batch.refresh_from_db()
+        self.assertEqual(
+            (batch.rows.count(), batch.uploaded_at, batch.status),
+            before,
+        )
 
     def test_issued_selection_round_trips_without_existing_beneficiary_records(self):
         self.assign(self.user, self.upg)

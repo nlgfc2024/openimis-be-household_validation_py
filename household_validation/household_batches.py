@@ -2,15 +2,10 @@
 from uuid import UUID
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.core.signing import BadSignature, Signer
 
 from household_validation.benefit_plan_access import access_control_enabled, require_batch_access
 from household_validation.models import HouseholdValidationBatch
 from household_validation.programmes import INDIVIDUAL
-
-
-def issued_batch_identifier(batch_id):
-    return Signer(salt="household-validation-issued-batch").sign(str(batch_id))
 
 
 def resolve_household_batch(batch_ids, user=None):
@@ -30,10 +25,8 @@ def resolve_household_batch(batch_ids, user=None):
         return None, None
     identifier = ids.pop()
     try:
-        if enforced or ":" in identifier:
-            identifier = Signer(salt="household-validation-issued-batch").unsign(identifier)
         batch_id = UUID(identifier)
-    except (BadSignature, ValueError):
+    except ValueError:
         if enforced:
             raise PermissionDenied("A valid issued validation batch is required.")
         return None, None
