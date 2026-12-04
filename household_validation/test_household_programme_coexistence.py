@@ -6,9 +6,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import graphene
+from django.contrib.contenttypes.models import ContentType
 from django.db import connection
 from django.test import TestCase, tag
 from django.test.utils import CaptureQueriesContext
+from tasks_management.models import Task
 
 from individual.models import (
     Group,
@@ -16,7 +18,9 @@ from individual.models import (
     Individual,
     IndividualDataSource,
     IndividualDataSourceUpload,
+    IndividualDataUploadRecords,
 )
+from individual.data_source import KYC_DETAILS_WORKFLOW_NAME
 
 from household_validation import test_individual_workbook as fixtures
 from household_validation import tests as household_fixtures
@@ -24,7 +28,10 @@ from household_validation.apps import DEFAULT_CONFIG, HouseholdValidationConfig
 from household_validation.individual_lists import IndividualValidationListService
 from household_validation.individual_selection import EligibleIndividualSelectionService
 from household_validation.models import HouseholdValidationBatch, HouseholdValidationBatchRow
-from household_validation.services import EligibleHouseholdSelectionService
+from household_validation.services import (
+    EligibleHouseholdSelectionService,
+    HouseholdValidationUploadService,
+)
 from household_validation.schema import Mutation, Query
 from household_validation.upload import VALIDATION_LIST_SHEET, parse_validation_workbook
 
@@ -203,6 +210,43 @@ class HouseholdProgrammeCoexistenceTests(TestCase):
         self.assertEqual(len(select_queries), 1)
         self.assertEqual(statuses[str(self.group.pk)], "APPROVED")
         self.assertEqual(statuses[str(second_group.pk)], "NOT_STARTED")
+
+    def test_rejected_kyc_task_does_not_block_a_new_submission(self):
+        upload = IndividualDataSourceUpload(
+            source_name="Rejected KYC task",
+            source_type="CSV",
+            status=IndividualDataSourceUpload.Status.WAITING_FOR_VERIFICATION,
+        )
+        upload.save(user=self.actor)
+        source = IndividualDataSource(
+            individual=self.person,
+            upload=upload,
+            validations={},
+            json_ext={"household_id": str(self.group.pk)},
+        )
+        source.save(user=self.actor)
+        upload_record = IndividualDataUploadRecords(
+            data_upload=upload,
+            workflow=KYC_DETAILS_WORKFLOW_NAME,
+        )
+        upload_record.save(user=self.actor)
+        task = Task(
+            source="import_valid_items",
+            entity_type=ContentType.objects.get_for_model(IndividualDataUploadRecords),
+            entity_id=str(upload_record.pk),
+            status=Task.Status.FAILED,
+        )
+        task.save(user=self.actor)
+
+        self.assertFalse(
+            HouseholdValidationUploadService._has_open_kyc_submission(self.group.pk),
+        )
+
+        task.status = Task.Status.ACCEPTED
+        task.save(user=self.actor)
+        self.assertTrue(
+            HouseholdValidationUploadService._has_open_kyc_submission(self.group.pk),
+        )
 
     def test_pwp_round_trip_with_empty_benefit_plan_code_with_individual_programme_enabled(self):
         self.round_trip("")
