@@ -4,7 +4,7 @@ import graphene
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.utils import timezone
 
-from household_validation.apps import HouseholdValidationConfig
+from household_validation.apps import HouseholdValidationConfig, kyc_workbook_enabled
 from household_validation.excel import ExcelValidationListExporter
 from household_validation.gql_permissions import require_permissions
 from household_validation.models import HouseholdValidationBatch
@@ -162,6 +162,7 @@ class HouseholdValidationUploadResultGQLType(graphene.ObjectType):
     errors = graphene.Int()
     error_messages = graphene.List(graphene.String)
     error_codes = graphene.List(graphene.String)
+    kyc_warnings = graphene.List(graphene.String)
 
 
 class GenerateHouseholdValidationListMutation(graphene.Mutation):
@@ -274,16 +275,16 @@ class GenerateHouseholdValidationListMutation(graphene.Mutation):
         )
         batch.save(user=info.context.user)
 
+        kyc_enabled = kyc_workbook_enabled(data.get("benefit_plan_code"))
         payment_providers = []
-        try:
-            from payroll.models import PaymentProvider
-            payment_providers = PaymentProvider.objects.filter(
-                is_deleted=False, is_active=True,
-            ).order_by("name")
-        except (ImportError, LookupError):
-            # Household validation remains usable in deployments without the
-            # payroll provider catalogue; Bank then stays a free text field.
-            pass
+        if kyc_enabled:
+            try:
+                from payroll.models import PaymentProvider
+                payment_providers = PaymentProvider.objects.filter(
+                    is_deleted=False, is_active=True,
+                ).order_by("name")
+            except (ImportError, LookupError):
+                pass
 
         workbook_bytes = ExcelValidationListExporter(
             selection_result,
@@ -293,6 +294,7 @@ class GenerateHouseholdValidationListMutation(graphene.Mutation):
             require_primary_worker_national_id=bool(
                 resolved_rule.get("require_primary_worker_national_id")
             ),
+            kyc_enabled=kyc_enabled,
             payment_providers=payment_providers,
         ).export_bytes()
         file_name = f"household_validation_{batch.id}.xlsx"
