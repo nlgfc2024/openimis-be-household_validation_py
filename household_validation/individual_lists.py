@@ -11,6 +11,10 @@ from individual.data_source import DEFAULT_DATA_SOURCE
 from individual.models import Individual
 
 from household_validation.apps import HouseholdValidationConfig
+from household_validation.benefit_plan_access import (
+    require_batch_access,
+    resolve_benefit_plan,
+)
 from household_validation.gql_permissions import require_permissions
 from household_validation.individual_snapshots import (
     SELECTION_ROW_KIND, SELECTION_STORAGE, is_individual_list,
@@ -45,6 +49,7 @@ class IndividualValidationListService:
         self._require(HouseholdValidationConfig.gql_mutation_generate_household_validation_list_perms)
         if resolve_programme_subject(benefit_plan_code) != INDIVIDUAL:
             raise ValidationError("Individual generation requires an INDIVIDUAL programme.")
+        benefit_plan = resolve_benefit_plan(benefit_plan_code, self.user)
         columns = resolve_programme_columns(benefit_plan_code)
         fields = resolve_individual_workbook_fields(benefit_plan_code)
         validate_individual_columns(columns, fields)
@@ -67,6 +72,7 @@ class IndividualValidationListService:
                 "selection_storage": SELECTION_STORAGE,
             })
             batch = HouseholdValidationBatch(
+                benefit_plan=benefit_plan,
                 district_id=geography.get("district_id"), ta_id=geography.get("ta_id"),
                 village_id=geography.get("village_id"), target_count=target_count,
                 hotspot_code=geography.get("hotspot_code"), catchment_code=geography.get("catchment_code"),
@@ -128,6 +134,7 @@ class IndividualValidationListService:
             raise ValidationError("Unknown individual validation batch.") from exc
         if not is_individual_list(batch):
             raise ValidationError("Batch is not a saved individual validation list.")
+        require_batch_access(batch, self.user)
         owner = batch.user_created_id == self.user.id
         if not owner and not getattr(self.user, "is_imis_admin", False) and not self.scoped_individuals(batch).exists():
             raise PermissionDenied("No currently accessible individuals in this saved list; creator or admin required.")

@@ -1,4 +1,5 @@
 from django.db import models
+from django.core.exceptions import PermissionDenied
 from django.utils.translation import gettext_lazy as _
 
 from core.models import HistoryModel
@@ -15,6 +16,13 @@ class HouseholdValidationBatch(HistoryModel):
         FAILED = "FAILED", _("Failed")
 
     source_file_name = models.CharField(max_length=255, null=True, blank=True)
+    benefit_plan = models.ForeignKey(
+        "social_protection.BenefitPlan",
+        models.DO_NOTHING,
+        null=True,
+        blank=True,
+        related_name="household_validation_batches",
+    )
     status = models.CharField(
         max_length=32,
         choices=Status.choices,
@@ -52,6 +60,21 @@ class HouseholdValidationBatch(HistoryModel):
 
     def __str__(self):
         return f"{self.source_file_name or 'Household validation batch'} ({self.status})"
+
+    def save(self, *args, user=None, **kwargs):
+        from household_validation.benefit_plan_access import (
+            access_control_enabled,
+            require_batch_access,
+        )
+
+        if access_control_enabled():
+            previous = None
+            if self.pk:
+                previous = type(self).objects.filter(pk=self.pk).only("benefit_plan_id").first()
+            if previous is not None and previous.benefit_plan_id != self.benefit_plan_id:
+                raise PermissionDenied("Validation batch ownership cannot be changed.")
+            require_batch_access(self, user)
+        return super().save(*args, user=user, **kwargs)
 
     class Meta:
         verbose_name = _("Household Validation Batch")

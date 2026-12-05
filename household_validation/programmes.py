@@ -1,7 +1,7 @@
 """Programme resolution shared by household and individual validation."""
 from copy import deepcopy
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import Q
 from individual.data_source import DEFAULT_DATA_SOURCE
 
@@ -129,9 +129,9 @@ def resolve_individual_workbook_fields(benefit_plan_code):
     return fields.get(benefit_plan_code.strip().upper(), [])
 
 
-def configured_programmes():
+def configured_programmes(user=None):
     rules = programme_rules(HouseholdValidationConfig.program_eligibility_rules or {})
-    return [
+    programmes = [
         {"benefit_plan_code": code, "subject": rule.get("subject", HOUSEHOLD),
          "data_source": rule.get("data_source", DEFAULT_DATA_SOURCE) if rule.get("subject") == INDIVIDUAL else None,
          "columns": resolve_programme_columns(code),
@@ -139,6 +139,20 @@ def configured_programmes():
          "blank_decision_behavior": "SKIP_ROW" if rule.get("subject") == INDIVIDUAL else None}
         for code, rule in sorted(rules.items())
     ]
+    from household_validation.benefit_plan_access import access_control_enabled
+
+    if not access_control_enabled():
+        return programmes
+    from household_validation.benefit_plan_access import resolve_benefit_plan
+
+    authorized = []
+    for programme in programmes:
+        try:
+            resolve_benefit_plan(programme["benefit_plan_code"], user)
+        except PermissionDenied:
+            continue
+        authorized.append(programme)
+    return authorized
 
 
 def selection_service(benefit_plan_code, user):

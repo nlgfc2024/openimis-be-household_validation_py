@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 from datetime import date
 from uuid import uuid4
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import transaction
 from django.db.models import Q
@@ -26,6 +26,12 @@ from household_validation.excel import (
 from household_validation.models import (
     HouseholdValidationBatch,
     HouseholdValidationBatchRow,
+)
+from household_validation.benefit_plan_access import (
+    access_control_enabled,
+    require_batch_access,
+    require_matching_project,
+    resolve_benefit_plan,
 )
 from household_validation.project_lookup import (
     ACTIVE_PROJECT_STATUSES,
@@ -74,16 +80,20 @@ class HouseholdValidationUploadService:
         self._group_cache = {}
         self._upload_attempt_id = None
         self._member_details_changed_group_ids = set()
+        self._batch = None
 
     def upload(self, file_or_bytes, dry_run=False, source_file_name=None):
         self._group_cache = {}
         self._member_details_changed_group_ids = set()
         self._upload_attempt_id = None
-        parsed = parse_validation_workbook(file_or_bytes)
+        parsed = parse_validation_workbook(file_or_bytes, user=self.user)
         if dry_run:
-            _, batch = resolve_household_batch(self._batch_ids(parsed))
+            _, batch = resolve_household_batch(self._batch_ids(parsed), user=self.user)
         else:
             batch = self._get_or_create_batch(parsed, source_file_name=source_file_name)
+        require_batch_access(batch, self.user)
+        self._batch = batch
+        self._validate_issued_selection(parsed, batch)
         parsed = self._validate_primary_worker_national_ids(parsed, batch)
         totals = {
             "rows_read": parsed.rows_read,
@@ -553,9 +563,13 @@ class HouseholdValidationUploadService:
         return str(uploaded_row.values.get("group_uuid") or "").strip()
 
     def _get_or_create_batch(self, parsed, source_file_name=None):
-        batch_id, existing = resolve_household_batch(self._batch_ids(parsed))
+        batch_id, existing = resolve_household_batch(
+            self._batch_ids(parsed), user=self.user
+        )
         if existing is not None:
             return existing
+        if access_control_enabled():
+            raise PermissionDenied("Uploads require an authorized issued validation batch.")
         batch = HouseholdValidationBatch(
             source_file_name=source_file_name,
             status=HouseholdValidationBatch.Status.PENDING,
@@ -564,6 +578,47 @@ class HouseholdValidationUploadService:
             batch.id = batch_id
         batch.save(user=self.user)
         return batch
+
+    def _validate_issued_selection(self, parsed, batch):
+        if not access_control_enabled():
+            return
+        issued = set(
+            batch.rows.filter(
+                is_deleted=False,
+                upload_attempt_id__isnull=True,
+                json_ext__kind="HOUSEHOLD_SELECTION",
+            ).values_list("group_id", "individual_id")
+        )
+        if not issued:
+            raise PermissionDenied("The issued validation selection cannot be verified.")
+        rows = [
+            *parsed.rows,
+            *(row.uploaded_row for row in getattr(parsed, "invalid_rows", [])),
+        ]
+        submitted = {
+            (
+                str(row.values.get("group_uuid") or "").strip(),
+                str(row.values.get("member_uuid") or "").strip(),
+            )
+            for row in rows
+        }
+        allowed = {(str(group_id), str(individual_id)) for group_id, individual_id in issued}
+        if (
+            not submitted
+            or len(submitted) != len(rows)
+            or any(pair not in allowed for pair in submitted)
+        ):
+            raise PermissionDenied("Workbook rows are outside the issued validation selection.")
+        for row in rows:
+            workbook_project_id = str(
+                row.values.get("project_id") or ""
+            ).strip()
+            if (workbook_project_id or row.project_id) and (
+                not row.project_id or self._project(row.project_id) is None
+            ):
+                raise PermissionDenied(
+                    "Workbook project identifiers are outside the authorized options."
+                )
 
     @staticmethod
     def _batch_ids(parsed):
@@ -820,7 +875,24 @@ class HouseholdValidationUploadService:
         if not project_id:
             return None
         try:
-            return Project.objects.filter(id=project_id).first()
+            queryset = Project.objects.filter(id=project_id)
+            if access_control_enabled():
+                queryset = Project.get_queryset(
+                    queryset.filter(is_deleted=False, status__in=ACTIVE_PROJECT_STATUSES),
+                    self.user,
+                )
+            project = queryset.first()
+            project = require_matching_project(project, self._batch)
+            if access_control_enabled() and project is not None:
+                allowed = {
+                    str(value)
+                    for value in (self._batch.json_ext or {}).get(
+                        "authorized_project_ids", []
+                    )
+                }
+                if str(project.pk) not in allowed:
+                    return None
+            return project
         except (ValueError, ValidationError):
             return None
 
@@ -829,8 +901,11 @@ class HouseholdValidationUploadService:
         if cache_key in self._group_cache:
             return self._group_cache[cache_key]
         try:
+            queryset = Group.objects.filter(id=group_id)
+            if access_control_enabled():
+                queryset = Group.get_queryset(queryset.filter(is_deleted=False), self.user)
             group = (
-                Group.objects.filter(id=group_id)
+                queryset
                 .select_related("location")
                 .prefetch_related("groupindividuals__individual")
                 .first()
@@ -926,6 +1001,9 @@ def build_validation_error_report(batch):
 
 
 class HouseholdValidationProjectLookupService:
+    def __init__(self, user=None):
+        self.user = user
+
     def list_projects(
         self,
         location_id=None,
@@ -933,10 +1011,16 @@ class HouseholdValidationProjectLookupService:
         hotspot_id=None,
         hotspot_code=None,
         catchment_id=None,
+        benefit_plan_id=None,
     ):
-        queryset = Project.objects.select_related("location").filter(
+        queryset = Project.objects.select_related("location")
+        if access_control_enabled():
+            queryset = Project.get_queryset(queryset.filter(is_deleted=False), self.user)
+        queryset = queryset.filter(
             status__in=ACTIVE_PROJECT_STATUSES,
         )
+        if benefit_plan_id is not None:
+            queryset = queryset.filter(benefit_plan_id=benefit_plan_id)
         queryset = self._apply_location_filter(
             queryset,
             location_id=location_id,
@@ -1003,6 +1087,11 @@ class EligibleHouseholdSelectionService(ValidationGeographyMixin):
         self._project_name_cache = {}
         self._eligibility_rule = None
         self._export_columns = None
+        self._benefit_plan = None
+
+    @property
+    def benefit_plan(self):
+        return self._benefit_plan
 
     @property
     def eligibility_rule(self):
@@ -1236,9 +1325,12 @@ class EligibleHouseholdSelectionService(ValidationGeographyMixin):
         rule = resolve_programme_rule(benefit_plan_code)
         if rule.get("subject", HOUSEHOLD) != HOUSEHOLD:
             raise ValidationError("Use individual validation selection for this programme.")
+        self._benefit_plan = resolve_benefit_plan(benefit_plan_code, self.user)
+        self._project_name_cache.clear()
         return rule
 
     def _resolve_export_columns(self, benefit_plan_code):
+        resolve_benefit_plan(benefit_plan_code, self.user)
         return resolve_programme_columns(benefit_plan_code)
 
     def _build_household(self, group):
@@ -1404,8 +1496,9 @@ class EligibleHouseholdSelectionService(ValidationGeographyMixin):
             return self._project_name_cache[location_id]
         project_names = [
             project.name
-            for project in HouseholdValidationProjectLookupService().list_projects(
+            for project in HouseholdValidationProjectLookupService(self.user).list_projects(
                 location_id=location_id,
+                benefit_plan_id=getattr(self._benefit_plan, "pk", None),
             )
             if project.name
         ]
