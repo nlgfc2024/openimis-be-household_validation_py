@@ -217,6 +217,7 @@ class HouseholdValidationUploadService:
             return totals
 
         self._upload_attempt_id = uuid4()
+        self._validation_row_ids = {}
         totals["batch_id"] = batch.id
         totals["upload_attempt_id"] = self._upload_attempt_id
         uploaded_at = timezone.now()
@@ -522,11 +523,9 @@ class HouseholdValidationUploadService:
                     continue
 
                 batch_id = getattr(batch, "pk", getattr(batch, "id", None))
-                validation_row = HouseholdValidationBatchRow.objects.filter(
-                    batch_id=batch_id,
-                    group_id=group_key,
-                    is_deleted=False,
-                ).order_by("-date_created").first()
+                validation_row_id = self._validation_row_ids.get(
+                    (str(batch_id), str(group_key), primary_row.row_number)
+                )
 
                 record = {
                     "form_number": values.get("form_number"),
@@ -544,7 +543,7 @@ class HouseholdValidationUploadService:
                     "bank": supplied["kyc_bank"],
                     "household_id": str(group_key),
                     "validation_batch_id": str(batch_id) if batch_id else None,
-                    "validation_row_id": str(validation_row.pk) if validation_row else None,
+                    "validation_row_id": validation_row_id,
                 }
 
                 required_columns = payment_details_required_columns()
@@ -1300,6 +1299,11 @@ class HouseholdValidationUploadService:
             },
         )
         batch_row.save(user=self.user)
+        if not hasattr(self, "_validation_row_ids"):
+            self._validation_row_ids = {}
+        self._validation_row_ids[
+            (str(batch.pk), str(batch_row.group_id), uploaded_row.row_number)
+        ] = str(batch_row.pk)
 
     def _project(self, project_id):
         if not project_id:

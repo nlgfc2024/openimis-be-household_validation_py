@@ -2,11 +2,12 @@ from io import BytesIO
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.formatting.rule import FormulaRule
-from openpyxl.styles import Font, PatternFill, Protection
+from openpyxl.styles import Font, PatternFill
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
+from core.excel import add_list_validation, create_options_sheet, format_protected_worksheet
 from household_validation.identity import get_household_form_number
 from household_validation.verification import (
     PARTICIPANT_STATUS_COLUMN, HOUSEHOLD_STATUS_COLUMN, BUSINESS_REJECTION_CODE,
@@ -360,8 +361,16 @@ class ExcelValidationListExporter:
             # a program has no select-type extra columns to allocate a sheet for.
             self._write_primary_worker_options(project_options_worksheet, 5)
         self._apply_validation(worksheet)
-        self._apply_protection(worksheet)
-        self._autosize_columns(worksheet)
+        format_protected_worksheet(
+            worksheet,
+            editable_column_indices={
+                index
+                for index, column in enumerate(self.columns, start=1)
+                if column in self._editable_columns
+            },
+            row_fills=None,
+            max_width=40,
+        )
         self._autosize_columns(project_options_worksheet)
 
         # Keep identifiers in each row for reliable upload matching and formulas,
@@ -381,18 +390,12 @@ class ExcelValidationListExporter:
         return output.getvalue()
 
     def _write_header(self, worksheet):
-        header_fill = PatternFill("solid", fgColor="D9EAD3")
         for column_number, title in enumerate(self.columns, start=1):
-            cell = worksheet.cell(
+            worksheet.cell(
                 row=1,
                 column=column_number,
                 value=EXCEL_COLUMN_LABELS.get(title, title),
             )
-            cell.font = Font(bold=True)
-            cell.fill = header_fill
-            cell.protection = Protection(locked=True)
-        worksheet.freeze_panes = "A2"
-        worksheet.auto_filter.ref = worksheet.dimensions
 
     def _write_rows(self, worksheet):
         household_fills = {}
@@ -420,7 +423,6 @@ class ExcelValidationListExporter:
                 if title in TEXT_COLUMNS:
                     cell.number_format = "@"
                 cell.fill = household_fill
-                cell.protection = Protection(locked=title not in self._editable_columns)
 
     def _write_project_options(self, workbook):
         worksheet = workbook.create_sheet(PROJECT_OPTIONS_SHEET)
@@ -442,23 +444,18 @@ class ExcelValidationListExporter:
 
     def _write_kyc_provider_options(self, workbook):
         """Provide active payment providers as the Bank dropdown source."""
-        if not self.payment_providers:
-            self._kyc_provider_range = None
-            return None
-        worksheet = workbook.create_sheet(KYC_PROVIDER_OPTIONS_SHEET)
-        worksheet.cell(row=1, column=1, value="bank")
         names = sorted({
             str(getattr(provider, "name", provider)).strip()
             for provider in self.payment_providers
             if str(getattr(provider, "name", provider)).strip()
         })
-        for row_number, name in enumerate(names, start=2):
-            worksheet.cell(row=row_number, column=1, value=name)
-        worksheet.sheet_state = "hidden"
-        self._kyc_provider_range = (
-            f"'{KYC_PROVIDER_OPTIONS_SHEET}'!$A$2:$A${len(names) + 1}"
+        self._kyc_provider_range = create_options_sheet(
+            workbook,
+            KYC_PROVIDER_OPTIONS_SHEET,
+            names,
+            header="bank",
         )
-        return worksheet
+        return workbook[KYC_PROVIDER_OPTIONS_SHEET] if self._kyc_provider_range else None
 
     def _write_status_formulas(self, worksheet):
         worker = self._column_letter("primary_worker")
@@ -670,19 +667,15 @@ class ExcelValidationListExporter:
                 )
 
         if self._kyc_provider_range:
-            bank_col = self._column_letter("kyc_bank")
-            bank_validation = DataValidation(
-                type="list",
-                formula1=self._kyc_provider_range,
+            add_list_validation(
+                worksheet,
+                self.columns.index("kyc_bank") + 1,
+                self._kyc_provider_range,
+                max_row=max_row,
                 allow_blank=True,
-                showDropDown=False,
-                showErrorMessage=True,
-                errorStyle="stop",
                 errorTitle="Select a payment provider",
                 error="Select a bank or mobile-money provider from the list.",
             )
-            worksheet.add_data_validation(bank_validation)
-            bank_validation.add(f"{bank_col}2:{bank_col}{max_row}")
 
         project_count = len([project for project in self.projects if self._project_name(project)])
         if project_count:
@@ -860,10 +853,6 @@ class ExcelValidationListExporter:
                 column_letter=column_letter,
                 dependency_formula=dep_met,
             )
-
-    def _apply_protection(self, worksheet):
-        worksheet.protection.sheet = True
-        worksheet.protection.enable()
 
     def _autosize_columns(self, worksheet):
         for column_cells in worksheet.columns:

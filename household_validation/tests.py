@@ -2613,6 +2613,10 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
         ).export_workbook()
         worksheet = workbook[VALIDATION_LIST_SHEET]
 
+        self.assertTrue(worksheet.protection.sheet)
+        self.assertFalse(worksheet.protection.autoFilter)
+        self.assertFalse(worksheet.protection.sort)
+        self.assertFalse(worksheet.protection.formatColumns)
         self.assertEqual(
             [self._cell(worksheet, key).value for key in (
                 "kyc_account_number", "kyc_account_name", "kyc_bank",
@@ -3455,6 +3459,9 @@ class UploadHardeningTest(TestCase):
         group = SimpleNamespace(id="group-1")
         member = SimpleNamespace(individual=SimpleNamespace(first_name="Ada", last_name="Worker"))
         service = HouseholdValidationUploadService(user=MagicMock())
+        service._validation_row_ids = {
+            ("batch-1", "group-1", row.row_number): "validation-row-1",
+        }
         providers = MagicMock()
         providers.values_list.return_value = ["TNM Mpamba"]
 
@@ -3465,21 +3472,45 @@ class UploadHardeningTest(TestCase):
                 "success": True, "data": {"workflows": [MagicMock()]},
             }),
             patch("individual.services.IndividualImportService") as import_service,
-            patch("household_validation.services.HouseholdValidationBatchRow.objects.filter") as validation_rows,
             patch.object(service, "_group", return_value=group),
             patch.object(service, "_group_individual", return_value=member),
             patch.object(service, "_has_open_kyc_submission", return_value=False),
         ):
             import_service.return_value.import_individuals.return_value = {"success": True}
-            validation_rows.return_value.order_by.return_value.first.return_value = None
             warnings = service._submit_workbook_kyc(
-                SimpleNamespace(json_ext={"benefit_plan_code": "pwp"}),
+                SimpleNamespace(pk="batch-1", json_ext={"benefit_plan_code": "pwp"}),
                 [row], {"group-1": [row]},
             )
 
         upload = import_service.return_value.import_individuals.call_args.args[0]
-        self.assertIn("account_number", upload.read().decode("utf-8"))
+        upload_text = upload.read().decode("utf-8")
+        self.assertIn("account_number", upload_text)
+        self.assertIn("validation_batch_id", upload_text)
+        self.assertIn("batch-1", upload_text)
+        self.assertIn("validation-row-1", upload_text)
         self.assertEqual(warnings, [])
+
+    def test_saved_validation_row_id_is_available_for_kyc_linkage(self):
+        uploaded_row = self._uploaded_row(2, "member-1", True)
+        batch = SimpleNamespace(pk="batch-1")
+        saved_row = SimpleNamespace(pk="validation-row-1", group_id="group-1", save=MagicMock())
+        service = HouseholdValidationUploadService(user=MagicMock())
+        service._upload_attempt_id = "attempt-1"
+
+        with patch(
+            "household_validation.services.HouseholdValidationBatchRow",
+            return_value=saved_row,
+        ):
+            service._save_batch_row(
+                batch,
+                uploaded_row,
+                group=SimpleNamespace(id="group-1"),
+            )
+
+        self.assertEqual(
+            service._validation_row_ids[("batch-1", "group-1", uploaded_row.row_number)],
+            "validation-row-1",
+        )
 
     def test_equal_national_id_and_account_number_blocks_kyc_submission(self):
         row = self._uploaded_row(2, "member-1", True)
@@ -3503,13 +3534,11 @@ class UploadHardeningTest(TestCase):
                 "success": True, "data": {"workflows": [MagicMock()]},
             }),
             patch("individual.services.IndividualImportService") as import_service,
-            patch("household_validation.services.HouseholdValidationBatchRow.objects.filter") as validation_rows,
             patch.object(service, "_group", return_value=SimpleNamespace(id="group-1")),
             patch.object(service, "_group_individual", return_value=member),
             patch.object(service, "_has_open_kyc_submission", return_value=False),
             patch.object(service, "_set_kyc_correction_status") as correction,
         ):
-            validation_rows.return_value.order_by.return_value.first.return_value = None
             warnings = service._submit_workbook_kyc(
                 SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
                 [row], {"group-1": [row]},
@@ -3551,13 +3580,11 @@ class UploadHardeningTest(TestCase):
                 "success": True, "data": {"workflows": [MagicMock()]},
             }),
             patch("individual.services.IndividualImportService") as import_service,
-            patch("household_validation.services.HouseholdValidationBatchRow.objects.filter") as validation_rows,
             patch.object(service, "_group", side_effect=lambda key: SimpleNamespace(id=key)),
             patch.object(service, "_group_individual", return_value=member),
             patch.object(service, "_has_open_kyc_submission", return_value=False),
             patch.object(service, "_set_kyc_correction_status") as correction,
         ):
-            validation_rows.return_value.order_by.return_value.first.return_value = None
             warnings = service._submit_workbook_kyc(
                 SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
                 rows,
@@ -3753,11 +3780,9 @@ class UploadHardeningTest(TestCase):
             patch.object(service, "_group_individual", return_value=member),
             patch.object(service, "_has_open_kyc_submission", return_value=False),
             patch.object(service, "_active_kyc_provider_names", return_value={"TNM Mpamba"}),
-            patch("household_validation.services.HouseholdValidationBatchRow.objects.filter") as validation_rows,
             patch("workflow.services.WorkflowService.get_workflows", side_effect=RuntimeError("workflow unavailable")),
             patch.object(service, "_set_kyc_correction_status") as correction,
         ):
-            validation_rows.return_value.order_by.return_value.first.return_value = None
             warnings = service._submit_workbook_kyc(
                 SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
                 [row, blank_row], {"group-1": [row], "group-2": [blank_row]},
@@ -3781,10 +3806,8 @@ class UploadHardeningTest(TestCase):
             patch.object(service, "_group_individual", return_value=member),
             patch.object(service, "_has_open_kyc_submission", return_value=False),
             patch.object(service, "_active_kyc_provider_names", return_value=None),
-            patch("household_validation.services.HouseholdValidationBatchRow.objects.filter") as validation_rows,
             patch.object(service, "_set_kyc_correction_status") as correction,
         ):
-            validation_rows.return_value.order_by.return_value.first.return_value = None
             warnings = service._submit_workbook_kyc(
                 SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
                 [row], {"group-1": [row]},
