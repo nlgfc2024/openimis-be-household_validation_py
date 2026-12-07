@@ -8,7 +8,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 
 
 def access_control_enabled():
-    from social_protection.benefit_plan_access import benefit_plan_access_control_enabled
+    from contribution_plan.mixins import benefit_plan_access_control_enabled
 
     return benefit_plan_access_control_enabled()
 
