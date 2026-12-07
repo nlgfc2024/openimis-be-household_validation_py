@@ -1,6 +1,6 @@
 from io import BytesIO
 
-from openpyxl import Workbook, load_workbook
+from openpyxl import Workbook
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Font, PatternFill
 from openpyxl.workbook.defined_name import DefinedName
@@ -123,25 +123,29 @@ def is_primary_worker_rejection(row):
     )
 
 
-def build_rejected_households_workbook_bytes(rows):
-    def issue_reason(row):
-        json_ext = row.json_ext or {}
-        if row.error_message:
-            return row.error_message
-        if json_ext.get("household_status") == NOT_VERIFIED:
-            return "household has no primary worker selected"
-        if json_ext.get("participant_status") == NOT_VERIFIED:
-            return "participant primary worker status was not recorded"
-        return None
-
-    issue_rows = [
-        row for row in rows
-        if is_primary_worker_rejection(row)
-        or (row.json_ext or {}).get("error_code") == BUSINESS_REJECTION_CODE
-        or issue_reason(row)
-    ]
+def _rejected_household_rows(rows):
     households = {}
-    for row in issue_rows:
+    for row in rows:
+        json_ext = row.json_ext or {}
+        reasons = set()
+        if row.error_message:
+            reasons.add(row.error_message)
+        if json_ext.get("household_status") == NOT_VERIFIED:
+            reasons.add("household has no primary worker selected")
+        if json_ext.get("participant_status") == NOT_VERIFIED:
+            reasons.add("participant primary worker status was not recorded")
+        reasons.update(
+            str(message)
+            for message in (json_ext.get("kyc_warnings") or [])
+            if message
+        )
+        if not (
+            is_primary_worker_rejection(row)
+            or json_ext.get("error_code") == BUSINESS_REJECTION_CODE
+            or reasons
+        ):
+            continue
+
         raw_row = row.raw_row or {}
         group_uuid = str(
             getattr(row, "group_id", None)
@@ -163,9 +167,12 @@ def build_rejected_households_workbook_bytes(rows):
         )
         if row.row_number is not None:
             household["row_numbers"].add(row.row_number)
-        reason = issue_reason(row)
-        if reason:
-            household["rejection_reasons"].add(reason)
+        household["rejection_reasons"].update(reasons)
+    return list(households.values())
+
+
+def build_rejected_households_workbook_bytes(rows):
+    households = _rejected_household_rows(rows)
 
     workbook = Workbook()
     worksheet = workbook.active
@@ -178,7 +185,7 @@ def build_rejected_households_workbook_bytes(rows):
     ]
     worksheet.append(headers)
 
-    for household in households.values():
+    for household in households:
         values = [
             household["form_number"],
             household["group_uuid"],
@@ -219,12 +226,6 @@ def build_upload_error_workbook_bytes(
     errors_by_group,
     unmapped_errors=None,
 ):
-    validation_report, _ = build_rejected_households_workbook_bytes(validation_rows)
-    validation_sheet = load_workbook(
-        BytesIO(validation_report),
-        data_only=True,
-    ).active
-
     workbook = Workbook()
     worksheet = workbook.active
     worksheet.title = "Errors"
@@ -243,14 +244,11 @@ def build_upload_error_workbook_bytes(
     ]
     worksheet.append(headers)
 
-    for form_number, group_id, row_numbers, error_message in validation_sheet.iter_rows(
-        min_row=2,
-        values_only=True,
-    ):
+    for household in _rejected_household_rows(validation_rows):
         worksheet.append([
-            form_number,
-            group_id,
-            row_numbers,
+            household["form_number"],
+            household["group_uuid"],
+            ", ".join(str(row_number) for row_number in sorted(household["row_numbers"])),
             None,
             None,
             None,
@@ -258,7 +256,7 @@ def build_upload_error_workbook_bytes(
             None,
             None,
             None,
-            error_message,
+            "; ".join(sorted(household["rejection_reasons"])),
         ])
 
     for error_message in unmapped_errors or []:
@@ -673,7 +671,7 @@ class ExcelValidationListExporter:
                 self._kyc_provider_range,
                 max_row=max_row,
                 allow_blank=True,
-                errorTitle="Select a payment provider",
+                error_title="Select a payment provider",
                 error="Select a bank or mobile-money provider from the list.",
             )
 
