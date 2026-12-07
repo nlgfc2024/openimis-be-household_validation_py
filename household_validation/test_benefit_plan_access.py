@@ -47,6 +47,10 @@ class HouseholdValidationAccessFlagTests(SimpleTestCase):
                 with patch.object(SocialProtectionConfig, "enable_benefit_plan_access_control", enabled):
                     self.assertEqual(access_control_enabled(), enabled)
 
+    def test_access_control_is_disabled_without_social_protection(self):
+        with patch("household_validation.benefit_plan_access.apps.is_installed", return_value=False):
+            self.assertFalse(access_control_enabled())
+
     def test_programmes_load_when_access_control_is_disabled(self):
         with patch.object(SocialProtectionConfig, "enable_benefit_plan_access_control", False):
             with patch.object(HouseholdValidationConfig, "program_eligibility_rules", {"UPG": {}}):
