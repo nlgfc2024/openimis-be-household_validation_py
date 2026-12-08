@@ -1,19 +1,24 @@
 import json
+import csv
+import logging
 from dataclasses import dataclass, replace
 from datetime import date
-from uuid import uuid4
+from io import StringIO
+from uuid import UUID, uuid4
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
+from django.core.files.uploadedfile import SimpleUploadedFile
 
 from individual.models import Group, GroupIndividual
 from individual.services import GroupIndividualService, IndividualService
 from project_social_protection.models import Project
 
 from household_validation.household_batches import resolve_household_batch
+from household_validation.apps import kyc_workbook_enabled
 from household_validation.geography import ValidationGeographyMixin
 from household_validation.programmes import (
     HOUSEHOLD, resolve_programme_rule, resolve_programme_columns,
@@ -21,6 +26,7 @@ from household_validation.programmes import (
 )
 from household_validation.excel import (
     LOCATION_COLUMN_TYPES,
+    build_upload_error_workbook_bytes,
     is_primary_worker_rejection,
 )
 from household_validation.models import (
@@ -43,6 +49,7 @@ from household_validation.selection import (
     is_truthy,
     select_households,
 )
+
 from household_validation.upload import (
     PRIMARY_WORKER_NATIONAL_ID_REQUIRED,
     InvalidWorkbookRow,
@@ -57,6 +64,8 @@ from household_validation.verification import (
     VERIFIED, NOT_VERIFIED, REJECTED, BUSINESS_REJECTION_CODE,
     resolve_participant_status, resolve_household_status,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _local_date(value):
@@ -81,11 +90,16 @@ class HouseholdValidationUploadService:
         self._upload_attempt_id = None
         self._member_details_changed_group_ids = set()
         self._batch = None
+        self.upload_error_report_bytes = None
+        self._upload_error_messages_by_group = {}
+        self._validation_row_ids = {}
 
     def upload(self, file_or_bytes, dry_run=False, source_file_name=None):
         self._group_cache = {}
         self._member_details_changed_group_ids = set()
         self._upload_attempt_id = None
+        self.upload_error_report_bytes = None
+        self._upload_error_messages_by_group = {}
         parsed = parse_validation_workbook(file_or_bytes, user=self.user)
         if dry_run:
             _, batch = resolve_household_batch(self._batch_ids(parsed), user=self.user)
@@ -111,6 +125,7 @@ class HouseholdValidationUploadService:
                 invalid_row.error_code
                 for invalid_row in getattr(parsed, "invalid_rows", [])
             }),
+            "kyc_warnings": [],
         }
         participant_update_group_keys = (
             self._accepted_validation_group_keys(parsed.rows)
@@ -203,6 +218,7 @@ class HouseholdValidationUploadService:
             return totals
 
         self._upload_attempt_id = uuid4()
+        self._validation_row_ids = {}
         totals["batch_id"] = batch.id
         totals["upload_attempt_id"] = self._upload_attempt_id
         uploaded_at = timezone.now()
@@ -308,7 +324,539 @@ class HouseholdValidationUploadService:
             batch.status = self._batch_status(totals)
             batch.error_summary = "\n".join(totals["error_messages"]) or None
             batch.save(user=self.user)
+        # Validation has committed independently. KYC must never roll it back:
+        # this call only creates protected, approval-gated KYC submissions.
+        totals["kyc_warnings"] = self._submit_workbook_kyc(
+            batch, uploaded_rows, successful_rows_by_group,
+        )
+        try:
+            missing_kyc_warning_groups = self._persist_kyc_warnings(
+                batch,
+                uploaded_rows,
+            )
+            if missing_kyc_warning_groups:
+                logger.error(
+                    "KYC warnings could not be linked to validation rows for households %s",
+                    sorted(missing_kyc_warning_groups),
+                )
+                totals["kyc_warnings"].append(
+                    "Some KYC messages could not be saved to the batch history report.",
+                )
+        except Exception:
+            logger.exception("Could not save KYC messages to household validation history")
+            totals["kyc_warnings"].append(
+                "KYC messages could not be saved to the batch history report.",
+            )
+        has_upload_errors = bool(
+            self._upload_error_messages_by_group
+            or any(totals.get(field) for field in (
+                "errors",
+                "participants_rejected",
+                "households_rejected",
+                "households_with_multiple_primary_workers",
+            ))
+        )
+        if has_upload_errors:
+            try:
+                validation_rows = list(
+                    batch.rows.filter(
+                        upload_attempt_id=self._upload_attempt_id,
+                        is_deleted=False,
+                    ).order_by("row_number")
+                )
+                invalid_row_errors = {
+                    error
+                    for invalid_row in getattr(parsed, "invalid_rows", [])
+                    for error in invalid_row.errors
+                }
+                unmapped_errors = [
+                    error
+                    for error in getattr(parsed, "errors", [])
+                    if error not in invalid_row_errors
+                ]
+                self.upload_error_report_bytes = build_upload_error_workbook_bytes(
+                    validation_rows,
+                    uploaded_rows,
+                    self._upload_error_messages_by_group,
+                    unmapped_errors,
+                )
+            except Exception:
+                logger.exception("Could not generate the household validation error workbook")
+                totals["errors"] += 1
+                totals["error_messages"].append(
+                    "The error workbook could not be generated; validation was still saved.",
+                )
         return totals
+
+    def _persist_kyc_warnings(self, batch, uploaded_rows):
+        warnings_by_group = self._upload_error_messages_by_group
+        if not warnings_by_group:
+            return set()
+
+        batch_id = str(getattr(batch, "pk", getattr(batch, "id", "")))
+        row_ids_by_group = {}
+        for uploaded_row in uploaded_rows:
+            group_key = str(self._uploaded_group_key(uploaded_row) or "")
+            if group_key not in warnings_by_group:
+                continue
+            row_id = self._validation_row_ids.get(
+                (batch_id, group_key, uploaded_row.row_number),
+            )
+            if row_id:
+                row_ids_by_group.setdefault(group_key, str(row_id))
+
+        rows_by_id = {
+            str(row.pk): row
+            for row in HouseholdValidationBatchRow.objects.filter(
+                batch=batch,
+                is_deleted=False,
+                pk__in=list(row_ids_by_group.values()),
+            )
+        }
+        missing_groups = set(warnings_by_group) - set(row_ids_by_group)
+        missing_groups.update(
+            group_key
+            for group_key, row_id in row_ids_by_group.items()
+            if row_id not in rows_by_id
+        )
+        with transaction.atomic():
+            for group_key, row_id in row_ids_by_group.items():
+                row = rows_by_id.get(row_id)
+                if row is None:
+                    continue
+                json_ext = row.json_ext or {}
+                messages = list(json_ext.get("kyc_warnings") or [])
+                for message in warnings_by_group[group_key]:
+                    if message not in messages:
+                        messages.append(message)
+                if messages != json_ext.get("kyc_warnings"):
+                    row.json_ext = {**json_ext, "kyc_warnings": messages}
+                    row.save(user=self.user)
+        return missing_groups
+
+    def _submit_workbook_kyc(self, batch, uploaded_rows, successful_rows_by_group):
+        """Submit complete primary-recipient KYC rows after validation commits."""
+        kyc_columns = ("kyc_account_number", "kyc_account_name", "kyc_bank")
+        typed_rows_by_group = {}
+        for row in uploaded_rows:
+            if not any(row.values.get(column) not in (None, "") for column in kyc_columns):
+                continue
+            group_key = self._uploaded_group_key(row)
+            if group_key:
+                typed_rows_by_group.setdefault(group_key, []).append(row)
+        if not typed_rows_by_group:
+            return []
+
+        warnings = []
+        warning_set = set()
+        correction_groups = set()
+        open_submission_groups = set()
+        self._upload_error_messages_by_group = {}
+
+        def add_warning(group_key, message):
+            rows = typed_rows_by_group.get(group_key, [])
+            source_row = rows[0] if rows else None
+            form_number = source_row.values.get("form_number") if source_row else None
+            household = form_number or group_key
+            row_number = getattr(source_row, "row_number", None)
+            location = f"Household {household}"
+            if row_number is not None:
+                location += f" (workbook row {row_number})"
+            warning = f"{location}: {message}"
+            warning_key = (str(group_key), message)
+            if warning_key not in warning_set:
+                warning_set.add(warning_key)
+                warnings.append(warning)
+            group_messages = self._upload_error_messages_by_group.setdefault(
+                str(group_key),
+                [],
+            )
+            if message not in group_messages:
+                group_messages.append(message)
+
+        def mark_for_correction(group_key, message):
+            correction_groups.add(group_key)
+            add_warning(group_key, message)
+
+        programme = (batch.json_ext or {}).get("benefit_plan_code")
+        if not kyc_workbook_enabled(programme):
+            for group_key in typed_rows_by_group:
+                add_warning(
+                    group_key,
+                    "KYC details were not submitted because workbook KYC capture is not enabled for this programme.",
+                )
+            return warnings
+
+        try:
+            from individual.apps import IndividualConfig
+
+            if not self._kyc_permissions_granted(IndividualConfig):
+                for group_key in typed_rows_by_group:
+                    add_warning(
+                        group_key,
+                        "KYC details were not submitted because the uploader lacks the required KYC permissions.",
+                    )
+                return warnings
+
+            from individual.data_source import (
+                KYC_DETAILS_WORKFLOW_NAME,
+                payment_details_required_columns,
+                payment_details_template_columns,
+            )
+            from individual.services import IndividualImportService
+            from workflow.services import WorkflowService
+
+            open_submission_groups = self._open_kyc_submission_group_ids(
+                set(typed_rows_by_group),
+            )
+            records = []
+            duplicate_candidates = {}
+
+            for group_key, typed_rows in typed_rows_by_group.items():
+                rows = successful_rows_by_group.get(group_key, [])
+                if not rows:
+                    mark_for_correction(
+                        group_key,
+                        "KYC details were not submitted because the household validation row was not applied.",
+                    )
+                    continue
+                primary_row = next((row for row in rows if row.primary_worker is True), None)
+                if primary_row is None or primary_row.household_status != VERIFIED:
+                    mark_for_correction(
+                        group_key,
+                        "KYC details were not submitted because the household does not have a verified primary recipient.",
+                    )
+                    continue
+
+                non_primary_kyc = any(
+                    row is not primary_row
+                    and any(row.values.get(column) not in (None, "") for column in kyc_columns)
+                    for row in typed_rows
+                )
+                if non_primary_kyc:
+                    mark_for_correction(
+                        group_key,
+                        "KYC details were entered on a non-primary household member and were not submitted.",
+                    )
+                    continue
+
+                values = primary_row.values
+                supplied = {
+                    column: self._normalize_national_id(values.get(column))
+                    for column in kyc_columns
+                }
+                if not any(supplied.values()):
+                    continue
+
+                national_id = self._normalize_national_id(values.get("national_id"))
+                duplicate_candidates[group_key] = {
+                    "national_id": national_id,
+                    "account_number": supplied["kyc_account_number"],
+                }
+                if any(not supplied[column] for column in kyc_columns) or not national_id:
+                    mark_for_correction(
+                        group_key,
+                        "KYC details are incomplete; provide the National ID, account number, account name, and bank/provider.",
+                    )
+                    continue
+
+                if national_id.casefold() == supplied["kyc_account_number"].casefold():
+                    mark_for_correction(
+                        group_key,
+                        "National ID and account number must be different; KYC details were not submitted.",
+                    )
+                    continue
+
+                member = self._group_individual(values["member_uuid"], group=self._group(group_key))
+                individual = getattr(member, "individual", None)
+                if individual is None or not str(individual.first_name or "").strip() or not str(individual.last_name or "").strip():
+                    mark_for_correction(
+                        group_key,
+                        "KYC details were not submitted because the primary recipient's first or last name is missing.",
+                    )
+                    continue
+
+                if group_key in open_submission_groups:
+                    add_warning(
+                        group_key,
+                        "A KYC submission is already awaiting resolution; the new KYC details were not submitted.",
+                    )
+                    continue
+
+                batch_id = getattr(batch, "pk", getattr(batch, "id", None))
+                validation_row_id = self._validation_row_ids.get(
+                    (str(batch_id), str(group_key), primary_row.row_number)
+                )
+
+                record = {
+                    "form_number": values.get("form_number"),
+                    "district": values.get("District"),
+                    "ta": values.get("TA"),
+                    "gvh": values.get("GVH"),
+                    "village": values.get("Village"),
+                    "catchment": values.get("Micro-Catchment"),
+                    "first_name": individual.first_name.strip(),
+                    "last_name": individual.last_name.strip(),
+                    "nid": national_id,
+                    "gender": values.get("member_gender"),
+                    "account_number": supplied["kyc_account_number"],
+                    "account_name": supplied["kyc_account_name"],
+                    "bank": supplied["kyc_bank"],
+                    "household_id": str(group_key),
+                    "validation_batch_id": str(batch_id) if batch_id else None,
+                    "validation_row_id": validation_row_id,
+                }
+
+                required_columns = payment_details_required_columns()
+                missing = [
+                    column for column in required_columns
+                    if not str(record.get(column) or "").strip()
+                ]
+                if missing:
+                    mark_for_correction(
+                        group_key,
+                        "KYC details do not contain all fields required by the configured KYC workflow.",
+                    )
+                    continue
+                records.append(record)
+
+            duplicate_groups = set()
+            for field, label in (
+                ("national_id", "National ID"),
+                ("account_number", "Account number"),
+            ):
+                groups_by_value = {}
+                for group_key, candidate in duplicate_candidates.items():
+                    value = candidate[field]
+                    if value:
+                        groups_by_value.setdefault(value.casefold(), set()).add(group_key)
+                for group_keys in groups_by_value.values():
+                    if len(group_keys) < 2:
+                        continue
+                    for group_key in group_keys:
+                        duplicate_groups.add(group_key)
+                        mark_for_correction(
+                            group_key,
+                            f"{label} is duplicated across households in this workbook; "
+                            "KYC details were not submitted.",
+                        )
+            records = [
+                record for record in records
+                if record["household_id"] not in duplicate_groups
+            ]
+
+            for group_key in correction_groups:
+                self._set_kyc_correction_status(group_key)
+            if not records:
+                return warnings
+
+            active_provider_names = self._active_kyc_provider_names()
+            provider_names = {
+                str(name).strip().casefold()
+                for name in (active_provider_names or ())
+                if str(name).strip()
+            }
+            if not provider_names:
+                for record in records:
+                    add_warning(
+                        record["household_id"],
+                        "KYC details were not submitted because no active payment providers are configured.",
+                    )
+                return warnings
+
+            invalid_records = [
+                record for record in records
+                if str(record.get("bank") or "").strip().casefold() not in provider_names
+            ]
+            for record in invalid_records:
+                group_key = record["household_id"]
+                mark_for_correction(
+                    group_key,
+                    "The selected bank/provider is not active and the KYC details were not submitted.",
+                )
+                self._set_kyc_correction_status(group_key)
+            records = [record for record in records if record not in invalid_records]
+            if not records:
+                return warnings
+
+            workflow_result = WorkflowService.get_workflows(KYC_DETAILS_WORKFLOW_NAME, "individual")
+            workflows = workflow_result.get("data", {}).get("workflows") if workflow_result.get("success") else None
+            if not workflows or len(workflows) != 1:
+                for record in records:
+                    add_warning(
+                        record["household_id"],
+                        "KYC details were not submitted because the KYC approval workflow is unavailable.",
+                    )
+                return warnings
+
+            template_columns = [
+                column for column in payment_details_template_columns()
+                if column in records[0]
+            ]
+            internal_columns = ["household_id", "validation_batch_id", "validation_row_id"]
+            fieldnames = template_columns + [column for column in internal_columns if column not in template_columns]
+            output = StringIO()
+            writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(records)
+            upload_file = SimpleUploadedFile(
+                "household_validation_kyc.csv", output.getvalue().encode("utf-8"), "text/csv",
+            )
+            result = IndividualImportService(self.user).import_individuals(upload_file, workflows[0], None)
+            if result and result.get("success"):
+                for group_key in {
+                    record["household_id"] for record in records
+                }:
+                    try:
+                        self._clear_kyc_correction_status(group_key)
+                    except Exception:
+                        logger.exception(
+                            "Could not clear stale KYC correction status for household %s",
+                            group_key,
+                        )
+                        add_warning(
+                            group_key,
+                            "KYC was submitted, but the household status could not be refreshed.",
+                        )
+            else:
+                for record in records:
+                    add_warning(
+                        record["household_id"],
+                        "KYC details were not submitted successfully; correct and upload them again.",
+                    )
+        except Exception:
+            logger.exception("Household validation KYC submission failed after validation commit")
+            failed_groups = set(typed_rows_by_group) - open_submission_groups
+            for group_key in failed_groups:
+                add_warning(
+                    group_key,
+                    "KYC details could not be submitted because of a processing error; validation was still saved.",
+                )
+        return warnings
+
+    @staticmethod
+    def _active_kyc_provider_names():
+        try:
+            from payroll.models import PaymentProvider
+        except (ImportError, LookupError):
+            return None
+        return set(PaymentProvider.objects.filter(
+            is_deleted=False, is_active=True,
+        ).values_list("name", flat=True))
+
+    def _kyc_permissions_granted(self, individual_config):
+        if self.user is None:
+            return False
+        create_permissions = getattr(individual_config, "gql_individual_create_perms", None) or []
+        payment_permissions = getattr(individual_config, "gql_kyc_payment_details_perms", None) or []
+        return bool(
+            create_permissions
+            and payment_permissions
+            and self.user.has_perms(create_permissions)
+            and self.user.has_perms(payment_permissions)
+        )
+
+    @staticmethod
+    def _has_open_kyc_submission(group_key):
+        return str(group_key) in HouseholdValidationUploadService._open_kyc_submission_group_ids(
+            [group_key],
+        )
+
+    @staticmethod
+    def _open_kyc_submission_group_ids(group_keys):
+        group_ids = {str(group_key) for group_key in group_keys if group_key}
+        if not group_ids:
+            return set()
+
+        try:
+            from django.contrib.contenttypes.models import ContentType
+            from individual.data_source import KYC_DETAILS_WORKFLOW_NAME
+            from individual.models import (
+                IndividualDataSource,
+                IndividualDataSourceUpload,
+                IndividualDataUploadRecords,
+            )
+            from tasks_management.models import Task
+        except ImportError:
+            return set()
+
+        source_rows = IndividualDataSource.objects.filter(
+            is_deleted=False,
+            json_ext__household_id__in=group_ids,
+        ).values_list(
+            "json_ext__household_id",
+            "upload_id",
+            "upload__status",
+        )
+        processing_statuses = {
+            IndividualDataSourceUpload.Status.PENDING,
+            IndividualDataSourceUpload.Status.TRIGGERED,
+            IndividualDataSourceUpload.Status.IN_PROGRESS,
+        }
+        open_group_ids = set()
+        waiting_sources = []
+        for group_id, upload_id, status in source_rows:
+            group_id = str(group_id)
+            if status in processing_statuses:
+                open_group_ids.add(group_id)
+            elif status == IndividualDataSourceUpload.Status.WAITING_FOR_VERIFICATION:
+                waiting_sources.append((group_id, upload_id))
+
+        pending_upload_ids = {upload_id for _, upload_id in waiting_sources}
+        if not pending_upload_ids:
+            return open_group_ids
+
+        upload_records = list(
+            IndividualDataUploadRecords.objects.filter(
+                workflow=KYC_DETAILS_WORKFLOW_NAME,
+                data_upload_id__in=pending_upload_ids,
+            ).values_list("id", "data_upload_id")
+        )
+        upload_id_by_record = {
+            str(record_id): upload_id
+            for record_id, upload_id in upload_records
+        }
+        if not upload_id_by_record:
+            return open_group_ids
+
+        open_record_ids = Task.objects.filter(
+            entity_type=ContentType.objects.get_for_model(IndividualDataUploadRecords),
+            entity_id__in=upload_id_by_record,
+            status__in=(Task.Status.ACCEPTED, Task.Status.RECEIVED),
+        ).values_list("entity_id", flat=True)
+        open_upload_ids = {
+            upload_id_by_record[record_id]
+            for record_id in open_record_ids
+            if record_id in upload_id_by_record
+        }
+        open_group_ids.update(
+            group_id
+            for group_id, upload_id in waiting_sources
+            if upload_id in open_upload_ids
+        )
+        return open_group_ids
+
+    def _set_kyc_correction_status(self, group_key):
+        group = self._group(group_key)
+        if group is None:
+            return
+        group.json_ext = {**(group.json_ext or {}), "kyc_status": "NEEDS_CORRECTION"}
+        group.save(user=self.user)
+
+    def _clear_kyc_correction_status(self, group_key):
+        group = self._group(group_key)
+        if group is None:
+            return
+        json_ext = group.json_ext or {}
+        if json_ext.get("kyc_status") != "NEEDS_CORRECTION":
+            return
+        group.json_ext = {
+            key: value
+            for key, value in json_ext.items()
+            if key != "kyc_status"
+        }
+        group.save(user=self.user)
+
 
     def _accepted_validation_group_keys(self, uploaded_rows):
         group_is_valid = {}
@@ -870,6 +1418,11 @@ class HouseholdValidationUploadService:
             },
         )
         batch_row.save(user=self.user)
+        if not hasattr(self, "_validation_row_ids"):
+            self._validation_row_ids = {}
+        self._validation_row_ids[
+            (str(batch.pk), str(batch_row.group_id), uploaded_row.row_number)
+        ] = str(batch_row.pk)
 
     def _project(self, project_id):
         if not project_id:
@@ -1078,6 +1631,7 @@ class HouseholdValidationPreviewRow:
     wealth_quintile: str | int | None
     last_verified_date: date | None
     validation_status: str | None
+    kyc_status: str
     prospective_projects: list[str]
 
 
@@ -1306,8 +1860,16 @@ class EligibleHouseholdSelectionService(ValidationGeographyMixin):
 
     def preview(self, **filters):
         selection_result = self.select(**filters)
+        group_ids = list(dict.fromkeys(
+            str(selected_member.household.id)
+            for selected_member in selection_result.member_rows
+        ))
+        kyc_statuses = self._kyc_statuses(group_ids)
         return [
-            self._preview_row(selected_member)
+            self._preview_row(
+                selected_member,
+                kyc_status=kyc_statuses.get(str(selected_member.household.id), "NOT_STARTED"),
+            )
             for selected_member in selection_result.member_rows
         ]
 
@@ -1440,7 +2002,7 @@ class EligibleHouseholdSelectionService(ValidationGeographyMixin):
         except ValueError:
             return None
 
-    def _preview_row(self, selected_member):
+    def _preview_row(self, selected_member, kyc_status=None):
         household = selected_member.household
         member = selected_member.member
         group = household.source
@@ -1469,8 +2031,94 @@ class EligibleHouseholdSelectionService(ValidationGeographyMixin):
             wealth_quintile=household.wealth_quintile,
             last_verified_date=household.last_verified_date,
             validation_status=group_json_ext.get("validation_status"),
+            kyc_status=(
+                kyc_status
+                if kyc_status is not None
+                else self._kyc_status(group.id)
+            ),
             prospective_projects=self._project_names(location),
         )
+
+    @staticmethod
+    def _kyc_status(group_id):
+        return EligibleHouseholdSelectionService._kyc_statuses([group_id]).get(
+            str(group_id), "NOT_STARTED",
+        )
+
+    @staticmethod
+    def _kyc_statuses(group_ids):
+        """Resolve statuses with one batched lookup for all KYC sources."""
+        valid_ids = []
+        for group_id in group_ids:
+            try:
+                valid_ids.append(str(UUID(str(group_id))))
+            except (TypeError, ValueError, AttributeError):
+                continue
+        if not valid_ids:
+            return {}
+
+        from individual.models import IndividualDataSource
+
+        valid_ids = list(dict.fromkeys(valid_ids))
+        groups = Group.objects.filter(id__in=valid_ids).values(
+            "id", "is_deleted", "json_ext",
+        )
+        groups_by_id = {str(row["id"]): row for row in groups}
+
+        sources = (
+            IndividualDataSource.objects.filter(
+                json_ext__household_id__in=valid_ids,
+            )
+            .order_by("date_created", "pk")
+            .values(
+                "json_ext__household_id",
+                "is_deleted",
+                "validations",
+                "upload__status",
+                "individual_id",
+            )
+        )
+        latest_sources = {}
+        for source in sources:
+            latest_sources[str(source["json_ext__household_id"])] = {
+                "is_deleted": source["is_deleted"],
+                "validations": source["validations"],
+                "upload_status": source["upload__status"],
+                "individual_id": source["individual_id"],
+            }
+
+        statuses = {}
+        for group_id in valid_ids:
+            row = groups_by_id.get(group_id)
+            if row is None:
+                statuses[group_id] = "NOT_STARTED"
+                continue
+            if (
+                not row["is_deleted"]
+                and (row["json_ext"] or {}).get("kyc_status") == "NEEDS_CORRECTION"
+            ):
+                statuses[group_id] = "NEEDS_CORRECTION"
+                continue
+            source = latest_sources.get(group_id)
+            if source is None:
+                statuses[group_id] = "NOT_STARTED"
+            elif source["is_deleted"]:
+                statuses[group_id] = "REJECTED"
+            elif source["upload_status"] == "PARTIAL_SUCCESS":
+                statuses[group_id] = (
+                    "APPROVED"
+                    if source["individual_id"] is not None
+                    else "NEEDS_CORRECTION"
+                )
+            elif (source["validations"] or {}).get("validation_errors"):
+                statuses[group_id] = "NEEDS_CORRECTION"
+            elif source["upload_status"] == "SUCCESS":
+                statuses[group_id] = "APPROVED"
+            elif source["upload_status"] == "FAIL":
+                statuses[group_id] = "NEEDS_CORRECTION"
+            else:
+                statuses[group_id] = "PENDING_APPROVAL"
+        return statuses
 
     def _member_name(self, group_individual):
         individual = getattr(group_individual, "individual", None)

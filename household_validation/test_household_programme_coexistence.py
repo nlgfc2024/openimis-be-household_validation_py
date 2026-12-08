@@ -2,13 +2,29 @@
 import base64
 from copy import deepcopy
 from datetime import date
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 import graphene
+from django.contrib.contenttypes.models import ContentType
+from django.db import connection
+from django.db.models import Q
 from django.test import TestCase, tag
+from django.test.utils import CaptureQueriesContext
+from openpyxl import load_workbook
+from tasks_management.models import Task
 
-from individual.models import Group, GroupIndividual, Individual
+from individual.models import (
+    Group,
+    GroupIndividual,
+    Individual,
+    IndividualDataSource,
+    IndividualDataSourceUpload,
+    IndividualDataUploadRecords,
+)
+from individual.data_source import KYC_DETAILS_WORKFLOW_NAME
 
 from household_validation import test_individual_workbook as fixtures
 from household_validation import tests as household_fixtures
@@ -16,6 +32,10 @@ from household_validation.apps import DEFAULT_CONFIG, HouseholdValidationConfig
 from household_validation.individual_lists import IndividualValidationListService
 from household_validation.individual_selection import EligibleIndividualSelectionService
 from household_validation.models import HouseholdValidationBatch, HouseholdValidationBatchRow
+from household_validation.services import (
+    EligibleHouseholdSelectionService,
+    HouseholdValidationUploadService,
+)
 from household_validation.schema import Mutation, Query
 from household_validation.upload import VALIDATION_LIST_SHEET, parse_validation_workbook
 
@@ -152,6 +172,193 @@ class HouseholdProgrammeCoexistenceTests(TestCase):
 
     def test_pwp_round_trip_without_benefit_plan_code_with_individual_programme_enabled(self):
         self.round_trip()
+
+    def test_pwp_default_validation_workbook_includes_kyc_when_opted_in(self):
+        setting = patch.object(HouseholdValidationConfig, "kyc_workbook_programmes", ["PWP"])
+        setting.start()
+        self.addCleanup(setting.stop)
+
+        generated, _workbook, headers = self.generate_workbook()
+
+        batch = HouseholdValidationBatch.objects.get(pk=generated["batchId"])
+        self.assertIsNone(batch.json_ext["benefit_plan_code"])
+        for key in ("kyc_account_number", "kyc_account_name", "kyc_bank"):
+            self.assertIn(key, headers)
+
+    def test_kyc_warnings_are_saved_for_batch_history_report(self):
+        attempt_id = uuid4()
+        with patch("household_validation.benefit_plan_access.access_control_enabled", return_value=False):
+            batch = HouseholdValidationBatch(status=HouseholdValidationBatch.Status.PENDING)
+            batch.save(user=self.actor)
+        row = HouseholdValidationBatchRow(
+            batch=batch,
+            upload_attempt_id=attempt_id,
+            group=self.group,
+            row_number=2,
+            raw_row={"form_number": "FORM-KYC-001", "group_uuid": str(self.group.pk)},
+        )
+        row.save(user=self.actor)
+        service = HouseholdValidationUploadService(self.actor)
+        service._validation_row_ids = {
+            (str(batch.pk), str(self.group.pk), 2): str(row.pk),
+        }
+        service._upload_error_messages_by_group = {
+            str(self.group.pk): ["KYC submission failed"],
+        }
+        uploaded_row = SimpleNamespace(
+            row_number=2,
+            values={"group_uuid": str(self.group.pk)},
+        )
+
+        missing_groups = service._persist_kyc_warnings(batch, [uploaded_row])
+        row.refresh_from_db()
+        info = SimpleNamespace(context=SimpleNamespace(user=self.actor))
+        with (
+            patch.object(Query, "_check_permissions"),
+            patch("household_validation.schema.access_control_enabled", return_value=False),
+            patch("household_validation.schema.filter_batches", side_effect=lambda queryset, *args, **kwargs: queryset),
+            patch("household_validation.schema.household_batch_scope", return_value=Q()),
+        ):
+            result = Query.resolve_household_validation_rejected_batch_rows(
+                None,
+                info,
+                batch_id=str(batch.pk),
+                upload_attempt_id=str(attempt_id),
+            )
+        report = load_workbook(BytesIO(base64.b64decode(result.file_base64))).active
+
+        self.assertEqual(missing_groups, set())
+        self.assertEqual(row.json_ext["kyc_warnings"], ["KYC submission failed"])
+        self.assertEqual(result.count, 1)
+        self.assertIn("KYC submission failed", report.cell(2, 4).value)
+
+    def test_kyc_statuses_fetch_all_household_sources_in_one_batch(self):
+        second_group = Group(code="COEX-HH-STATUS", location=self.village)
+        second_group.save(user=self.actor)
+        upload = IndividualDataSourceUpload(
+            source_name="KYC status query test",
+            source_type="CSV",
+            status=IndividualDataSourceUpload.Status.SUCCESS,
+        )
+        upload.save(user=self.actor)
+        source = IndividualDataSource(
+            individual=self.person,
+            upload=upload,
+            validations={},
+            json_ext={"household_id": str(self.group.pk)},
+        )
+        source.save(user=self.actor)
+        partial_upload = IndividualDataSourceUpload(
+            source_name="Partial KYC status query test",
+            source_type="CSV",
+            status=IndividualDataSourceUpload.Status.PARTIAL_SUCCESS,
+        )
+        partial_upload.save(user=self.actor)
+        unapplied_source = IndividualDataSource(
+            upload=partial_upload,
+            validations={},
+            json_ext={"household_id": str(second_group.pk)},
+        )
+        unapplied_source.save(user=self.actor)
+
+        with CaptureQueriesContext(connection) as queries:
+            statuses = EligibleHouseholdSelectionService._kyc_statuses(
+                [self.group.pk, second_group.pk],
+            )
+
+        select_queries = [
+            query for query in queries
+            if query["sql"].lstrip().upper().startswith("SELECT")
+        ]
+        self.assertEqual(len(select_queries), 2)
+        self.assertEqual(statuses[str(self.group.pk)], "APPROVED")
+        self.assertEqual(statuses[str(second_group.pk)], "NEEDS_CORRECTION")
+
+    def test_rejected_kyc_task_does_not_block_a_new_submission(self):
+        upload = IndividualDataSourceUpload(
+            source_name="Rejected KYC task",
+            source_type="CSV",
+            status=IndividualDataSourceUpload.Status.WAITING_FOR_VERIFICATION,
+        )
+        upload.save(user=self.actor)
+        source = IndividualDataSource(
+            individual=self.person,
+            upload=upload,
+            validations={},
+            json_ext={"household_id": str(self.group.pk)},
+        )
+        source.save(user=self.actor)
+        upload_record = IndividualDataUploadRecords(
+            data_upload=upload,
+            workflow=KYC_DETAILS_WORKFLOW_NAME,
+        )
+        upload_record.save(user=self.actor)
+        task = Task(
+            source="import_valid_items",
+            entity_type=ContentType.objects.get_for_model(IndividualDataUploadRecords),
+            entity_id=str(upload_record.pk),
+            status=Task.Status.FAILED,
+        )
+        task.save(user=self.actor)
+
+        self.assertFalse(
+            HouseholdValidationUploadService._has_open_kyc_submission(self.group.pk),
+        )
+
+        task.status = Task.Status.ACCEPTED
+        task.save(user=self.actor)
+        self.assertTrue(
+            HouseholdValidationUploadService._has_open_kyc_submission(self.group.pk),
+        )
+
+    def test_open_kyc_submissions_are_resolved_for_many_households_in_fixed_queries(self):
+        second_group = Group(code="COEX-HH-OPEN-KYC", location=self.village)
+        second_group.save(user=self.actor)
+        groups = [self.group, second_group]
+        records = []
+        for group, task_status in zip(
+            groups,
+            (Task.Status.ACCEPTED, Task.Status.FAILED),
+        ):
+            upload = IndividualDataSourceUpload(
+                source_name=f"KYC upload {group.pk}",
+                source_type="CSV",
+                status=IndividualDataSourceUpload.Status.WAITING_FOR_VERIFICATION,
+            )
+            upload.save(user=self.actor)
+            IndividualDataSource(
+                individual=self.person,
+                upload=upload,
+                validations={},
+                json_ext={"household_id": str(group.pk)},
+            ).save(user=self.actor)
+            record = IndividualDataUploadRecords(
+                data_upload=upload,
+                workflow=KYC_DETAILS_WORKFLOW_NAME,
+            )
+            record.save(user=self.actor)
+            records.append((record, task_status))
+
+        content_type = ContentType.objects.get_for_model(IndividualDataUploadRecords)
+        for record, status in records:
+            Task(
+                source="import_valid_items",
+                entity_type=content_type,
+                entity_id=str(record.pk),
+                status=status,
+            ).save(user=self.actor)
+
+        with CaptureQueriesContext(connection) as queries:
+            open_groups = HouseholdValidationUploadService._open_kyc_submission_group_ids(
+                {str(group.pk) for group in groups},
+            )
+
+        select_queries = [
+            query for query in queries
+            if query["sql"].lstrip().upper().startswith("SELECT")
+        ]
+        self.assertEqual(len(select_queries), 3)
+        self.assertEqual(open_groups, {str(self.group.pk)})
 
     def test_pwp_round_trip_with_empty_benefit_plan_code_with_individual_programme_enabled(self):
         self.round_trip("")

@@ -156,6 +156,9 @@ DEFAULT_CONFIG = {
     # column_name and exactly one of json_ext_key or location_type (R/D/W/V).
     # Deployments choose their own identity keys and geography labels.
     "individual_workbook_fields": {},
+    # Programme codes allowed to collect KYC in household workbooks. Other
+    # programme exports retain their existing shape unless opted in here.
+    "kyc_workbook_programmes": [],
     "program_specific_export_columns": {
         "PWP": [
             {
@@ -219,6 +222,7 @@ class HouseholdValidationConfig(AppConfig):
     program_eligibility_rules = None
     program_specific_export_columns = None
     individual_workbook_fields = None
+    kyc_workbook_programmes = None
     export_column_options_overrides = None
 
     @classmethod
@@ -232,6 +236,8 @@ class HouseholdValidationConfig(AppConfig):
             programme_rules(cfg["program_eligibility_rules"])
         if "individual_workbook_fields" in cfg:
             individual_workbook_fields(cfg["individual_workbook_fields"])
+        if "kyc_workbook_programmes" in cfg:
+            cfg = {**cfg, "kyc_workbook_programmes": kyc_workbook_programmes(cfg["kyc_workbook_programmes"])}
         stale_keys = [key for key in RETIRED_CONFIG_KEYS if key in cfg]
         if stale_keys:
             logger.warning(
@@ -262,8 +268,27 @@ class HouseholdValidationConfig(AppConfig):
         try:
             programme_rules(config["program_eligibility_rules"])
             individual_workbook_fields(config["individual_workbook_fields"])
+            kyc_workbook_programmes(config["kyc_workbook_programmes"])
         except ValidationError as exc:
             raise ValidationError({"config": exc.messages}) from exc
+
+
+def kyc_workbook_programmes(value):
+    """Validate and canonicalise the household programmes that collect KYC."""
+    if not isinstance(value, (list, tuple)):
+        raise ValidationError("kyc_workbook_programmes must be a list of non-empty programme codes.")
+    programmes = [str(code).strip().upper() for code in value]
+    if any(not code for code in programmes) or len(set(programmes)) != len(programmes):
+        raise ValidationError("kyc_workbook_programmes must contain unique, non-empty programme codes.")
+    return programmes
+
+
+def kyc_workbook_enabled(programme):
+    """Whether a programme is opted in; omitted codes follow the PWP default."""
+    code = str(programme or "PWP").strip().upper()
+    return code in set(
+        kyc_workbook_programmes(HouseholdValidationConfig.kyc_workbook_programmes or [])
+    )
 
 
 def apply_column_option_overrides(columns):

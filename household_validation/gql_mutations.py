@@ -5,7 +5,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from household_validation.apps import HouseholdValidationConfig
+from household_validation.apps import HouseholdValidationConfig, kyc_workbook_enabled
 from household_validation.benefit_plan_access import access_control_enabled
 from household_validation.excel import ExcelValidationListExporter
 from household_validation.gql_permissions import require_permissions
@@ -164,6 +164,8 @@ class HouseholdValidationUploadResultGQLType(graphene.ObjectType):
     errors = graphene.Int()
     error_messages = graphene.List(graphene.String)
     error_codes = graphene.List(graphene.String)
+    error_report_file_name = graphene.String()
+    error_report_file_base64 = graphene.String()
 
 
 class GenerateHouseholdValidationListMutation(graphene.Mutation):
@@ -302,15 +304,28 @@ class GenerateHouseholdValidationListMutation(graphene.Mutation):
                     evidence, info.context.user, batch_size=500
                 )
 
-            workbook_bytes = ExcelValidationListExporter(
-                selection_result,
-                batch_id=batch.id,
-                projects=projects,
-                additional_columns=service.export_columns or [],
-                require_primary_worker_national_id=bool(
-                    resolved_rule.get("require_primary_worker_national_id")
-                ),
-            ).export_bytes()
+        kyc_enabled = kyc_workbook_enabled(data.get("benefit_plan_code"))
+        payment_providers = []
+        if kyc_enabled:
+            try:
+                from payroll.models import PaymentProvider
+                payment_providers = PaymentProvider.objects.filter(
+                    is_deleted=False, is_active=True,
+                ).order_by("name")
+            except (ImportError, LookupError):
+                pass
+
+        workbook_bytes = ExcelValidationListExporter(
+            selection_result,
+            batch_id=batch.id,
+            projects=projects,
+            additional_columns=service.export_columns or [],
+            require_primary_worker_national_id=bool(
+                resolved_rule.get("require_primary_worker_national_id")
+            ),
+            kyc_enabled=kyc_enabled,
+            payment_providers=payment_providers,
+        ).export_bytes()
         file_name = f"household_validation_{batch.id}.xlsx"
         return HouseholdValidationGenerateResultGQLType(
             batch_id=batch.id,
@@ -343,9 +358,30 @@ class UploadHouseholdValidationListMutation(graphene.Mutation):
         except Exception as exc:
             raise ValidationError("household_validation.upload.invalid_base64") from exc
 
-        totals = HouseholdValidationUploadService(info.context.user).upload(
+        upload_service = HouseholdValidationUploadService(info.context.user)
+        totals = upload_service.upload(
             workbook_bytes,
             dry_run=data.get("dry_run") or False,
             source_file_name=data.get("source_file_name"),
         )
+        kyc_errors = totals.pop("kyc_warnings", [])
+        if kyc_errors:
+            totals["errors"] += len(kyc_errors)
+            totals["error_messages"].extend(kyc_errors)
+        report_perms = (
+            HouseholdValidationConfig.gql_query_household_validation_error_report_perms
+            or []
+        )
+        if (
+            upload_service.upload_error_report_bytes
+            and report_perms
+            and info.context.user.has_perms(report_perms)
+        ):
+            batch_id = totals.get("batch_id")
+            totals["error_report_file_name"] = (
+                f"household_validation_errors_{batch_id}.xlsx"
+            )
+            totals["error_report_file_base64"] = base64.b64encode(
+                upload_service.upload_error_report_bytes,
+            ).decode("ascii")
         return HouseholdValidationUploadResultGQLType(**totals)

@@ -2,11 +2,12 @@ from io import BytesIO
 
 from openpyxl import Workbook
 from openpyxl.formatting.rule import FormulaRule
-from openpyxl.styles import Font, PatternFill, Protection
+from openpyxl.styles import Font, PatternFill
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
+from core.excel import add_list_validation, create_options_sheet, format_protected_worksheet
 from household_validation.identity import get_household_form_number
 from household_validation.verification import (
     PARTICIPANT_STATUS_COLUMN, HOUSEHOLD_STATUS_COLUMN, BUSINESS_REJECTION_CODE,
@@ -52,6 +53,11 @@ EXCEL_COLUMNS = [
     "relationship",
     "member_dob",
     "national_id",
+    # Captured by field staff in this workbook, but deliberately submitted
+    # through the protected KYC workflow rather than applied by validation.
+    "kyc_account_number",
+    "kyc_account_name",
+    "kyc_bank",
     "primary_worker",
     "member_gender",
     "member_age",
@@ -67,12 +73,22 @@ EXCEL_COLUMNS = [
     HOUSEHOLD_STATUS_COLUMN,
 ]
 
+# Keep the persisted/import key stable while presenting the requested name to
+# field staff in the validation workbook.
+EXCEL_COLUMN_LABELS = {
+    "household_wealth_quintile": "household_classification",
+}
+
 PROJECT_OPTIONS_SHEET = "Project Options"
 PROJECT_OPTIONS_HEADERS = ["project_id", "project", "project_label"]
 EMPTY_DROPDOWN_RANGE = f"'{PROJECT_OPTIONS_SHEET}'!$D$2"
+KYC_PROVIDER_OPTIONS_SHEET = "KYC Provider Options"
 
 EDITABLE_COLUMNS = {
     "national_id",
+    "kyc_account_number",
+    "kyc_account_name",
+    "kyc_bank",
     "primary_worker",
     "project",
     "validation_notes",
@@ -81,6 +97,9 @@ EDITABLE_COLUMNS = {
 TEXT_COLUMNS = {
     "form_number",
     "national_id",
+    "kyc_account_number",
+    "kyc_account_name",
+    "kyc_bank",
 }
 
 PRIMARY_WORKER_REJECTION_CODE = "MULTIPLE_PRIMARY_WORKERS"
@@ -104,25 +123,29 @@ def is_primary_worker_rejection(row):
     )
 
 
-def build_rejected_households_workbook_bytes(rows):
-    def issue_reason(row):
-        json_ext = row.json_ext or {}
-        if row.error_message:
-            return row.error_message
-        if json_ext.get("household_status") == NOT_VERIFIED:
-            return "household has no primary worker selected"
-        if json_ext.get("participant_status") == NOT_VERIFIED:
-            return "participant primary worker status was not recorded"
-        return None
-
-    issue_rows = [
-        row for row in rows
-        if is_primary_worker_rejection(row)
-        or (row.json_ext or {}).get("error_code") == BUSINESS_REJECTION_CODE
-        or issue_reason(row)
-    ]
+def _rejected_household_rows(rows):
     households = {}
-    for row in issue_rows:
+    for row in rows:
+        json_ext = row.json_ext or {}
+        reasons = set()
+        if row.error_message:
+            reasons.add(row.error_message)
+        if json_ext.get("household_status") == NOT_VERIFIED:
+            reasons.add("household has no primary worker selected")
+        if json_ext.get("participant_status") == NOT_VERIFIED:
+            reasons.add("participant primary worker status was not recorded")
+        reasons.update(
+            str(message)
+            for message in (json_ext.get("kyc_warnings") or [])
+            if message
+        )
+        if not (
+            is_primary_worker_rejection(row)
+            or json_ext.get("error_code") == BUSINESS_REJECTION_CODE
+            or reasons
+        ):
+            continue
+
         raw_row = row.raw_row or {}
         group_uuid = str(
             getattr(row, "group_id", None)
@@ -144,9 +167,12 @@ def build_rejected_households_workbook_bytes(rows):
         )
         if row.row_number is not None:
             household["row_numbers"].add(row.row_number)
-        reason = issue_reason(row)
-        if reason:
-            household["rejection_reasons"].add(reason)
+        household["rejection_reasons"].update(reasons)
+    return list(households.values())
+
+
+def build_rejected_households_workbook_bytes(rows):
+    households = _rejected_household_rows(rows)
 
     workbook = Workbook()
     worksheet = workbook.active
@@ -159,7 +185,7 @@ def build_rejected_households_workbook_bytes(rows):
     ]
     worksheet.append(headers)
 
-    for household in households.values():
+    for household in households:
         values = [
             household["form_number"],
             household["group_uuid"],
@@ -194,6 +220,91 @@ def build_rejected_households_workbook_bytes(rows):
     return output.getvalue(), len(households)
 
 
+def build_upload_error_workbook_bytes(
+    validation_rows,
+    uploaded_rows,
+    errors_by_group,
+    unmapped_errors=None,
+):
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Errors"
+    headers = [
+        "form_number",
+        "household_id",
+        "workbook_row",
+        "member_name",
+        "relationship",
+        "primary_worker",
+        "national_id",
+        "kyc_account_number",
+        "kyc_account_name",
+        "kyc_bank",
+        "error_message",
+    ]
+    worksheet.append(headers)
+
+    for household in _rejected_household_rows(validation_rows):
+        worksheet.append([
+            household["form_number"],
+            household["group_uuid"],
+            ", ".join(str(row_number) for row_number in sorted(household["row_numbers"])),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "; ".join(sorted(household["rejection_reasons"])),
+        ])
+
+    for error_message in unmapped_errors or []:
+        worksheet.append([None, None, None, None, None, None, None, None, None, None, error_message])
+
+    for uploaded_row in uploaded_rows:
+        values = uploaded_row.values or {}
+        group_key = str(values.get("group_uuid") or "").strip()
+        messages = errors_by_group.get(group_key)
+        if not messages:
+            continue
+        worksheet.append([
+            values.get("form_number"),
+            group_key,
+            uploaded_row.row_number,
+            values.get("member_name"),
+            values.get("relationship"),
+            uploaded_row.primary_worker,
+            values.get("national_id"),
+            values.get("kyc_account_number"),
+            values.get("kyc_account_name"),
+            values.get("kyc_bank"),
+            "; ".join(dict.fromkeys(messages)),
+        ])
+        for cell in worksheet[worksheet.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+
+    for cell in worksheet[1]:
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill(fill_type="solid", fgColor="FCE4D6")
+    worksheet.freeze_panes = "A2"
+    worksheet.auto_filter.ref = worksheet.dimensions
+    for column_index, column_cells in enumerate(worksheet.columns, start=1):
+        max_length = max(
+            len(str(cell.value)) if cell.value is not None else 0
+            for cell in column_cells
+        )
+        worksheet.column_dimensions[get_column_letter(column_index)].width = min(
+            max(max_length + 2, 12),
+            60,
+        )
+
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
 class ExcelValidationListExporter:
     def __init__(
         self,
@@ -202,20 +313,25 @@ class ExcelValidationListExporter:
         projects=None,
         additional_columns=None,
         require_primary_worker_national_id=False,
+        payment_providers=None,
+        kyc_enabled=False,
     ):
         self.selection_result = selection_result
         self.batch_id = batch_id
         self.projects = projects or []
         self.additional_columns = additional_columns or []
         self.require_primary_worker_national_id = require_primary_worker_national_id
+        self.payment_providers = payment_providers or []
+        self.kyc_enabled = kyc_enabled
         self._column_by_key = {col["key"]: col for col in self.additional_columns}
-        insert_at = EXCEL_COLUMNS.index(EXTRA_COLUMNS_INSERT_AFTER) + 1
+        base_columns = [column for column in EXCEL_COLUMNS if self.kyc_enabled or not column.startswith("kyc_")]
+        insert_at = base_columns.index(EXTRA_COLUMNS_INSERT_AFTER) + 1
         self.columns = (
-            EXCEL_COLUMNS[:insert_at]
+            base_columns[:insert_at]
             + [col["column_name"] for col in self.additional_columns]
-            + EXCEL_COLUMNS[insert_at:]
+            + base_columns[insert_at:]
         )
-        self._editable_columns = EDITABLE_COLUMNS | {
+        self._editable_columns = ({column for column in EDITABLE_COLUMNS if self.kyc_enabled or not column.startswith("kyc_")}) | {
             col["column_name"] for col in self.additional_columns
         }
         self._select_ranges = {}
@@ -233,6 +349,7 @@ class ExcelValidationListExporter:
         self._write_rows(worksheet)
         self._write_status_formulas(worksheet)
         project_options_worksheet = self._write_project_options(workbook)
+        self._write_kyc_provider_options(workbook)
         extra_options_worksheet, primary_worker_col_index = self._write_extra_column_options(workbook)
         if extra_options_worksheet is not None:
             self._write_primary_worker_options(extra_options_worksheet, primary_worker_col_index)
@@ -242,8 +359,16 @@ class ExcelValidationListExporter:
             # a program has no select-type extra columns to allocate a sheet for.
             self._write_primary_worker_options(project_options_worksheet, 5)
         self._apply_validation(worksheet)
-        self._apply_protection(worksheet)
-        self._autosize_columns(worksheet)
+        format_protected_worksheet(
+            worksheet,
+            editable_column_indices={
+                index
+                for index, column in enumerate(self.columns, start=1)
+                if column in self._editable_columns
+            },
+            row_fills=None,
+            max_width=40,
+        )
         self._autosize_columns(project_options_worksheet)
 
         # Keep identifiers in each row for reliable upload matching and formulas,
@@ -263,14 +388,12 @@ class ExcelValidationListExporter:
         return output.getvalue()
 
     def _write_header(self, worksheet):
-        header_fill = PatternFill("solid", fgColor="D9EAD3")
         for column_number, title in enumerate(self.columns, start=1):
-            cell = worksheet.cell(row=1, column=column_number, value=title)
-            cell.font = Font(bold=True)
-            cell.fill = header_fill
-            cell.protection = Protection(locked=True)
-        worksheet.freeze_panes = "A2"
-        worksheet.auto_filter.ref = worksheet.dimensions
+            worksheet.cell(
+                row=1,
+                column=column_number,
+                value=EXCEL_COLUMN_LABELS.get(title, title),
+            )
 
     def _write_rows(self, worksheet):
         household_fills = {}
@@ -298,7 +421,6 @@ class ExcelValidationListExporter:
                 if title in TEXT_COLUMNS:
                     cell.number_format = "@"
                 cell.fill = household_fill
-                cell.protection = Protection(locked=title not in self._editable_columns)
 
     def _write_project_options(self, workbook):
         worksheet = workbook.create_sheet(PROJECT_OPTIONS_SHEET)
@@ -317,6 +439,21 @@ class ExcelValidationListExporter:
         worksheet.cell(row=2, column=4, value='=""')
         worksheet.sheet_state = "hidden"
         return worksheet
+
+    def _write_kyc_provider_options(self, workbook):
+        """Provide active payment providers as the Bank dropdown source."""
+        names = sorted({
+            str(getattr(provider, "name", provider)).strip()
+            for provider in self.payment_providers
+            if str(getattr(provider, "name", provider)).strip()
+        })
+        self._kyc_provider_range = create_options_sheet(
+            workbook,
+            KYC_PROVIDER_OPTIONS_SHEET,
+            names,
+            header="bank",
+        )
+        return workbook[KYC_PROVIDER_OPTIONS_SHEET] if self._kyc_provider_range else None
 
     def _write_status_formulas(self, worksheet):
         worker = self._column_letter("primary_worker")
@@ -413,6 +550,9 @@ class ExcelValidationListExporter:
             "member_uuid": str(member.id),
             "member_name": self._member_name(individual),
             "national_id": self._national_id(individual),
+            "kyc_account_number": None,
+            "kyc_account_name": None,
+            "kyc_bank": None,
             "member_gender": member.gender,
             "member_dob": member.dob,
             "member_age": member.age,
@@ -489,6 +629,50 @@ class ExcelValidationListExporter:
                     fill=PatternFill(fill_type="solid", fgColor="FFFFC7CE"),
                     font=Font(color="FF9C0006"),
                 ),
+            )
+
+        if self.kyc_enabled:
+            national_id_col = self._column_letter("national_id")
+            account_number_col = self._column_letter("kyc_account_number")
+            same_identifier_formula = (
+                f'AND(LEN(TRIM(${national_id_col}2&""))>0,'
+                f'LEN(TRIM(${account_number_col}2&""))>0,'
+                f'UPPER(TRIM(${national_id_col}2&""))='
+                f'UPPER(TRIM(${account_number_col}2&"")))'
+            )
+            for column in (national_id_col, account_number_col):
+                worksheet.conditional_formatting.add(
+                    f"{column}2:{column}{max_row}",
+                    FormulaRule(
+                        formula=[same_identifier_formula],
+                        fill=PatternFill(fill_type="solid", fgColor="FFFFC7CE"),
+                        font=Font(color="FF9C0006"),
+                    ),
+                )
+            for column in (national_id_col, account_number_col):
+                duplicate_formula = (
+                    f'AND(LEN(TRIM(${column}2&""))>0,'
+                    f'SUMPRODUCT(--(UPPER(TRIM(${column}$2:${column}${max_row}&""))='
+                    f'UPPER(TRIM(${column}2&""))))>1)'
+                )
+                worksheet.conditional_formatting.add(
+                    f"{column}2:{column}{max_row}",
+                    FormulaRule(
+                        formula=[duplicate_formula],
+                        fill=PatternFill(fill_type="solid", fgColor="FFFFC7CE"),
+                        font=Font(color="FF9C0006"),
+                    ),
+                )
+
+        if self._kyc_provider_range:
+            add_list_validation(
+                worksheet,
+                self.columns.index("kyc_bank") + 1,
+                self._kyc_provider_range,
+                max_row=max_row,
+                allow_blank=True,
+                error_title="Select a payment provider",
+                error="Select a bank or mobile-money provider from the list.",
             )
 
         project_count = len([project for project in self.projects if self._project_name(project)])
@@ -667,10 +851,6 @@ class ExcelValidationListExporter:
                 column_letter=column_letter,
                 dependency_formula=dep_met,
             )
-
-    def _apply_protection(self, worksheet):
-        worksheet.protection.sheet = True
-        worksheet.protection.enable()
 
     def _autosize_columns(self, worksheet):
         for column_cells in worksheet.columns:

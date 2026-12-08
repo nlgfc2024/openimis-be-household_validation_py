@@ -36,10 +36,13 @@ from household_validation.apps import (
     RIGHT_HOUSEHOLD_VALIDATION_QUERY_EXPORT,
     RIGHT_HOUSEHOLD_VALIDATION_UPLOAD,
     HouseholdValidationConfig,
+    kyc_workbook_enabled,
+    kyc_workbook_programmes,
 )
 from household_validation.excel import (
     EMPTY_DROPDOWN_RANGE,
     EXCEL_COLUMNS,
+    EXCEL_COLUMN_LABELS,
     EXTRA_COLUMN_OPTIONS_SHEET,
     EXTRA_COLUMNS_INSERT_AFTER,
     HOUSEHOLD_ROW_COLORS,
@@ -48,12 +51,16 @@ from household_validation.excel import (
     PROJECT_OPTIONS_SHEET,
     ExcelValidationListExporter,
     build_rejected_households_workbook_bytes,
+    build_upload_error_workbook_bytes,
 )
 from household_validation.gql_permissions import (
     HouseholdValidationPermissionError,
     require_permissions,
 )
-from household_validation.gql_mutations import GenerateHouseholdValidationListMutation
+from household_validation.gql_mutations import (
+    GenerateHouseholdValidationListMutation,
+    UploadHouseholdValidationListMutation,
+)
 from household_validation.models import HouseholdValidationBatchRow
 from household_validation.project_lookup import (
     ACTIVE_PROJECT_STATUSES,
@@ -149,17 +156,19 @@ BUSINESS_DURATION_COLUMN = "Business Period (in years)"
 BUSINESS_COLUMNS = {HAS_BUSINESS_COLUMN, BUSINESS_TYPE_COLUMN, BUSINESS_DURATION_COLUMN}
 
 
-def _all_columns(extra_columns=PWP_EXPORT_COLUMNS):
+def _all_columns(extra_columns=PWP_EXPORT_COLUMNS, kyc_enabled=False):
     """EXCEL_COLUMNS with `extra_columns`' column_name values inserted the
     same way ExcelValidationListExporter does, for building test fixtures."""
-    insert_at = EXCEL_COLUMNS.index(EXTRA_COLUMNS_INSERT_AFTER) + 1
-    return EXCEL_COLUMNS[:insert_at] + [col["column_name"] for col in extra_columns] + EXCEL_COLUMNS[insert_at:]
+    columns = [column for column in EXCEL_COLUMNS if kyc_enabled or not column.startswith("kyc_")]
+    insert_at = columns.index(EXTRA_COLUMNS_INSERT_AFTER) + 1
+    return columns[:insert_at] + [col["column_name"] for col in extra_columns] + columns[insert_at:]
 
 
 class HouseholdValidationConfigTest(TestCase):
     def test_pwp_is_the_only_shipped_default_program(self):
         self.assertEqual(list(DEFAULT_CONFIG["program_eligibility_rules"]), ["PWP"])
         self.assertEqual(list(DEFAULT_CONFIG["program_specific_export_columns"]), ["PWP"])
+        self.assertEqual(DEFAULT_CONFIG["kyc_workbook_programmes"], [])
         self.assertEqual(
             [
                 col["key"]
@@ -167,6 +176,126 @@ class HouseholdValidationConfigTest(TestCase):
             ],
             ["has_business", "business_type", "business_duration"],
         )
+
+    def test_kyc_programmes_are_validated_and_normalized(self):
+        self.assertEqual(kyc_workbook_programmes([" pwp ", "umep"]), ["PWP", "UMEP"])
+        with self.assertRaises(ValidationError):
+            kyc_workbook_programmes(["PWP", "pwp"])
+        with self.assertRaises(ValidationError):
+            kyc_workbook_programmes("PWP")
+
+    def test_kyc_enablement_matches_programmes_case_insensitively(self):
+        previous = HouseholdValidationConfig.kyc_workbook_programmes
+        self.addCleanup(setattr, HouseholdValidationConfig, "kyc_workbook_programmes", previous)
+        HouseholdValidationConfig.kyc_workbook_programmes = ["PWP"]
+        self.assertTrue(kyc_workbook_enabled(" pwp "))
+        self.assertTrue(kyc_workbook_enabled(None))
+        self.assertTrue(kyc_workbook_enabled(""))
+        self.assertFalse(kyc_workbook_enabled("UMEP"))
+        self.assertFalse(kyc_workbook_enabled("202693377"))
+
+    def test_kyc_workbook_capture_is_disabled_by_default(self):
+        self.assertEqual(DEFAULT_CONFIG["kyc_workbook_programmes"], [])
+        previous = HouseholdValidationConfig.kyc_workbook_programmes
+        self.addCleanup(setattr, HouseholdValidationConfig, "kyc_workbook_programmes", previous)
+        HouseholdValidationConfig.kyc_workbook_programmes = DEFAULT_CONFIG["kyc_workbook_programmes"]
+        self.assertFalse(kyc_workbook_enabled("PWP"))
+
+    def test_kyc_status_reflects_approval_and_validation_results(self):
+        group_id = uuid4()
+        group_row = {
+            "id": group_id,
+            "is_deleted": False,
+            "json_ext": {},
+        }
+        source_row = {
+            "json_ext__household_id": str(group_id),
+            "is_deleted": False,
+            "validations": {},
+            "upload__status": "SUCCESS",
+            "individual_id": "individual-1",
+        }
+
+        def resolve_status():
+            with (
+                patch("household_validation.services.Group.objects.filter") as group_filter,
+                patch("individual.models.IndividualDataSource.objects.filter") as source_filter,
+            ):
+                group_filter.return_value.values.return_value = [group_row]
+                source_filter.return_value.order_by.return_value.values.return_value = [source_row]
+                return EligibleHouseholdSelectionService._kyc_statuses([group_id])
+
+        self.assertEqual(resolve_status()[str(group_id)], "APPROVED")
+
+        source_row["validations"] = {"validation_errors": ["Invalid account"]}
+        self.assertEqual(resolve_status()[str(group_id)], "NEEDS_CORRECTION")
+
+        source_row["validations"] = {}
+        source_row["upload__status"] = "PARTIAL_SUCCESS"
+        self.assertEqual(resolve_status()[str(group_id)], "APPROVED")
+
+        group_row["json_ext"] = {"kyc_status": "NEEDS_CORRECTION"}
+        self.assertEqual(resolve_status()[str(group_id)], "NEEDS_CORRECTION")
+
+    def test_partial_success_uses_individual_id_to_confirm_applied_rows(self):
+        accepted_id = uuid4()
+        unapplied_id = uuid4()
+        groups = [
+            {
+                "id": accepted_id,
+                "is_deleted": False,
+                "json_ext": {},
+            },
+            {
+                "id": unapplied_id,
+                "is_deleted": False,
+                "json_ext": {},
+            },
+        ]
+        sources = [
+            {
+                "json_ext__household_id": str(accepted_id),
+                "is_deleted": False,
+                "validations": {"validation_errors": ["another record was rejected"]},
+                "upload__status": "PARTIAL_SUCCESS",
+                "individual_id": "individual-accepted",
+            },
+            {
+                "json_ext__household_id": str(unapplied_id),
+                "is_deleted": False,
+                "validations": {"validation_errors": []},
+                "upload__status": "PARTIAL_SUCCESS",
+                "individual_id": None,
+            },
+        ]
+        with (
+            patch("household_validation.services.Group.objects.filter") as group_filter,
+            patch("individual.models.IndividualDataSource.objects.filter") as source_filter,
+        ):
+            group_filter.return_value.values.return_value = groups
+            source_filter.return_value.order_by.return_value.values.return_value = sources
+            self.assertEqual(
+                EligibleHouseholdSelectionService._kyc_statuses([accepted_id, unapplied_id]),
+                {
+                    str(accepted_id): "APPROVED",
+                    str(unapplied_id): "NEEDS_CORRECTION",
+                },
+            )
+
+    def test_new_kyc_submission_clears_stale_correction_status(self):
+        group = SimpleNamespace(
+            json_ext={
+                "kyc_status": "NEEDS_CORRECTION",
+                "validation_status": "VERIFIED",
+            },
+            save=MagicMock(),
+        )
+        service = HouseholdValidationUploadService(user=MagicMock())
+        with patch.object(service, "_group", return_value=group):
+            service._clear_kyc_correction_status("group-1")
+
+        self.assertEqual(group.json_ext, {"validation_status": "VERIFIED"})
+        group.save.assert_called_once_with(user=service.user)
 
     def test_retired_business_columns_enabled_warns_on_load(self):
         with self.assertLogs("household_validation.apps", level="WARNING") as logs:
@@ -488,6 +617,133 @@ class RejectedHouseholdsWorkbookTest(TestCase):
         self.assertIn("FORM-002", str(values))
         self.assertIn("FORM-003", str(values))
         self.assertIn("household has no primary worker selected", str(values))
+
+
+class UploadErrorWorkbookTest(TestCase):
+    def test_combines_validation_errors_and_all_rows_for_affected_households(self):
+        validation_rows = [
+            SimpleNamespace(
+                row_number=2,
+                group_id="validation-group",
+                raw_row={
+                    "form_number": "FORM-000",
+                    "group_uuid": "validation-group",
+                },
+                json_ext={},
+                error_message="National ID is invalid.",
+            ),
+        ]
+        uploaded_rows = [
+            SimpleNamespace(
+                row_number=4,
+                primary_worker=False,
+                values={
+                    "form_number": "FORM-001",
+                    "group_uuid": "group-1",
+                    "member_name": "Mary Member",
+                    "relationship": "SPOUSE",
+                    "national_id": "NID-001",
+                    "kyc_account_number": "12345",
+                    "kyc_account_name": "Mary Member",
+                    "kyc_bank": "Airtel Money",
+                },
+            ),
+            SimpleNamespace(
+                row_number=5,
+                primary_worker=True,
+                values={
+                    "form_number": "FORM-001",
+                    "group_uuid": "group-1",
+                    "member_name": "Primary Member",
+                    "relationship": "HEAD",
+                    "national_id": "NID-002",
+                    "kyc_account_number": "67890",
+                    "kyc_account_name": "Primary Member",
+                    "kyc_bank": "Airtel Money",
+                },
+            ),
+            SimpleNamespace(
+                row_number=6,
+                primary_worker=True,
+                values={
+                    "form_number": "FORM-002",
+                    "group_uuid": "group-2",
+                    "member_name": "Other Household",
+                },
+            ),
+        ]
+        warning = "KYC details were entered on a non-primary household member."
+
+        report = build_upload_error_workbook_bytes(
+            validation_rows,
+            uploaded_rows,
+            {"group-1": [warning]},
+            ["Missing required columns: member_uuid"],
+        )
+        worksheet = load_workbook(BytesIO(report), data_only=True)["Errors"]
+
+        self.assertEqual(worksheet.max_row, 5)
+        self.assertEqual(worksheet.cell(2, 1).value, "FORM-000")
+        self.assertEqual(worksheet.cell(2, 11).value, "National ID is invalid.")
+        self.assertEqual(
+            worksheet.cell(3, 11).value,
+            "Missing required columns: member_uuid",
+        )
+        self.assertEqual(worksheet.cell(4, 1).value, "FORM-001")
+        self.assertEqual(worksheet.cell(4, 4).value, "Mary Member")
+        self.assertEqual(worksheet.cell(4, 11).value, warning)
+        self.assertEqual(worksheet.cell(5, 4).value, "Primary Member")
+        self.assertNotIn("FORM-002", [row[0] for row in worksheet.iter_rows(
+            min_row=2, max_col=1, values_only=True,
+        )])
+
+
+class ErrorReportMutationTest(TestCase):
+    def test_merges_kyc_errors_and_includes_report_only_with_permission(self):
+        batch_id = uuid4()
+
+        def mutate_with_permission(granted):
+            user = SimpleNamespace(has_perms=MagicMock(return_value=granted))
+            info = SimpleNamespace(context=SimpleNamespace(user=user))
+            upload_service = SimpleNamespace(
+                upload=MagicMock(return_value={
+                    "batch_id": batch_id,
+                    "errors": 0,
+                    "error_messages": [],
+                    "kyc_warnings": ["KYC error"],
+                }),
+                upload_error_report_bytes=b"workbook",
+            )
+            with (
+                patch.object(GenerateHouseholdValidationListMutation, "_validate_user"),
+                patch(
+                    "household_validation.gql_mutations.HouseholdValidationUploadService",
+                    return_value=upload_service,
+                ),
+            ):
+                return UploadHouseholdValidationListMutation.mutate(
+                    None,
+                    info,
+                    file_base64=base64.b64encode(b"source workbook").decode("ascii"),
+                )
+
+        permitted_result = mutate_with_permission(True)
+        self.assertEqual(
+            permitted_result.error_report_file_name,
+            f"household_validation_errors_{batch_id}.xlsx",
+        )
+        self.assertEqual(permitted_result.errors, 1)
+        self.assertEqual(permitted_result.error_messages, ["KYC error"])
+        self.assertEqual(
+            base64.b64decode(permitted_result.error_report_file_base64),
+            b"workbook",
+        )
+
+        denied_result = mutate_with_permission(False)
+        self.assertEqual(denied_result.errors, 1)
+        self.assertEqual(denied_result.error_messages, ["KYC error"])
+        self.assertIsNone(denied_result.error_report_file_name)
+        self.assertIsNone(denied_result.error_report_file_base64)
 
 
 def _dob_for_age(age):
@@ -2311,7 +2567,10 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
         workbook = load_workbook(BytesIO(content))
         worksheet = workbook[VALIDATION_LIST_SHEET]
         headers = [cell.value for cell in worksheet[1]]
-        self.assertEqual(headers, EXCEL_COLUMNS)
+        self.assertEqual(
+            headers,
+            [EXCEL_COLUMN_LABELS.get(column, column) for column in _all_columns([])],
+        )
         self.assertNotIn(EXTRA_COLUMN_OPTIONS_SHEET, workbook.sheetnames)
         self.assertEqual(worksheet.max_row, 3)
         self.assertTrue(worksheet.protection.sheet)
@@ -2331,10 +2590,14 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
             self.assertNotIn("#REF!", cell.value)
         self.assertEqual(
             self._value(worksheet, "participant_status"),
-            '=IF(OR(UPPER(TRIM(P2&""))="YES",UPPER(TRIM(P2&""))="Y",'
-            'UPPER(TRIM(P2&""))="TRUE",UPPER(TRIM(P2&""))="1",'
-            'UPPER(TRIM(P2&""))="NO",UPPER(TRIM(P2&""))="N",'
-            'UPPER(TRIM(P2&""))="FALSE",UPPER(TRIM(P2&""))="0"),"VERIFIED","NOT_VERIFIED")',
+            f'=IF(OR(UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="YES",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="Y",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="TRUE",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="1",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="NO",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="N",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="FALSE",'
+            f'UPPER(TRIM({self._cell(worksheet, "primary_worker").column_letter}2&""))="0"),"VERIFIED","NOT_VERIFIED")',
         )
         worker_col = self._cell(worksheet, "primary_worker").column_letter
         self.assertIn(f"${worker_col}$2:${worker_col}$3", self._value(worksheet, "household_status"))
@@ -2370,6 +2633,92 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
         self.assertEqual(parsed.rows[0].values["validation_notes"], "Confirmed")
         for column in BUSINESS_COLUMNS:
             self.assertIsNone(parsed.rows[0].values[column])
+
+    def test_kyc_enabled_export_includes_editable_fields_and_provider_dropdown(self):
+        from household_validation.excel import KYC_PROVIDER_OPTIONS_SHEET
+
+        workbook = ExcelValidationListExporter(
+            self._selection_result(), "batch-1",
+            kyc_enabled=True,
+            payment_providers=[SimpleNamespace(name="TNM Mpamba"), SimpleNamespace(name="Airtel Money")],
+        ).export_workbook()
+        worksheet = workbook[VALIDATION_LIST_SHEET]
+
+        self.assertTrue(worksheet.protection.sheet)
+        self.assertFalse(worksheet.protection.autoFilter)
+        self.assertFalse(worksheet.protection.sort)
+        self.assertFalse(worksheet.protection.formatColumns)
+        self.assertEqual(
+            [self._cell(worksheet, key).value for key in (
+                "kyc_account_number", "kyc_account_name", "kyc_bank",
+            )],
+            [None, None, None],
+        )
+        self.assertTrue(all(
+            not self._cell(worksheet, key).protection.locked
+            for key in ("kyc_account_number", "kyc_account_name", "kyc_bank")
+        ))
+        self.assertEqual(workbook[KYC_PROVIDER_OPTIONS_SHEET].sheet_state, "hidden")
+        self.assertEqual(
+            [workbook[KYC_PROVIDER_OPTIONS_SHEET].cell(row, 1).value for row in (2, 3)],
+            ["Airtel Money", "TNM Mpamba"],
+        )
+        bank = self._cell(worksheet, "kyc_bank").column_letter
+        provider_validation = next(
+            validation
+            for validation in worksheet.data_validations.dataValidation
+            if (
+                f"{bank}2" in str(validation.sqref)
+                and KYC_PROVIDER_OPTIONS_SHEET in validation.formula1
+            )
+        )
+        self.assertEqual(
+            provider_validation.errorTitle,
+            "Select a payment provider",
+        )
+        national_id = self._cell(worksheet, "national_id").column_letter
+        account_number = self._cell(worksheet, "kyc_account_number").column_letter
+        same_identifier_formula = (
+            f'AND(LEN(TRIM(${national_id}2&""))>0,'
+            f'LEN(TRIM(${account_number}2&""))>0,'
+            f'UPPER(TRIM(${national_id}2&""))=UPPER(TRIM(${account_number}2&"")))'
+        )
+        duplicate_formulas = {
+            column: (
+                f'AND(LEN(TRIM(${column}2&""))>0,'
+                f'SUMPRODUCT(--(UPPER(TRIM(${column}$2:${column}${worksheet.max_row}&""))='
+                f'UPPER(TRIM(${column}2&""))))>1)'
+            )
+            for column in (national_id, account_number)
+        }
+        for column in (national_id, account_number):
+            target = (
+                f"{column}2"
+                if worksheet.max_row == 2
+                else f"{column}2:{column}{worksheet.max_row}"
+            )
+            self.assertTrue(any(
+                str(formatting.sqref) == target
+                and any(
+                    rule.formula == [same_identifier_formula]
+                    for rule in worksheet.conditional_formatting[formatting]
+                )
+                for formatting in worksheet.conditional_formatting
+            ))
+            self.assertTrue(any(
+                str(formatting.sqref) == target
+                and any(
+                    rule.formula == [duplicate_formulas[column]]
+                    for rule in worksheet.conditional_formatting[formatting]
+                )
+                for formatting in worksheet.conditional_formatting
+            ))
+
+    def test_default_export_omits_kyc_fields(self):
+        worksheet = ExcelValidationListExporter(
+            self._selection_result(), "batch-1",
+        ).export_workbook()[VALIDATION_LIST_SHEET]
+        self.assertNotIn("kyc_account_number", [cell.value for cell in worksheet[1]])
 
     def test_household_status_formula_does_not_depend_on_participant_status(self):
         # participant_status is VERIFIED on any answered primary_worker cell
@@ -2424,7 +2773,10 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
                     self._selection_result(), "batch-1", additional_columns=extra_columns,
                 ).export_workbook()
                 headers = [cell.value for cell in workbook[VALIDATION_LIST_SHEET][1]]
-                self.assertEqual(headers, _all_columns(extra_columns))
+                self.assertEqual(
+                    headers,
+                    [EXCEL_COLUMN_LABELS.get(column, column) for column in _all_columns(extra_columns)],
+                )
                 self.assertEqual(
                     EXTRA_COLUMN_OPTIONS_SHEET in workbook.sheetnames,
                     any(col["type"] == "select" for col in extra_columns),
@@ -2437,7 +2789,7 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
         workbook = load_workbook(BytesIO(content))
         worksheet = workbook[VALIDATION_LIST_SHEET]
         self.assertEqual(worksheet.max_row, 1)
-        self.assertEqual(worksheet.max_column, len(EXCEL_COLUMNS))
+        self.assertEqual(worksheet.max_column, len(_all_columns([])))
         self.assertNotIn(EXTRA_COLUMN_OPTIONS_SHEET, workbook.sheetnames)
         self.assertEqual(len(worksheet.data_validations.dataValidation), 1)
 
@@ -2522,8 +2874,8 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
         worksheet = workbook["Validation List"]
 
         self.assertEqual(
-            [worksheet.cell(row=1, column=index).value for index in range(1, len(EXCEL_COLUMNS) + 1)],
-            EXCEL_COLUMNS,
+            [worksheet.cell(row=1, column=index).value for index in range(1, len(_all_columns([])) + 1)],
+            [EXCEL_COLUMN_LABELS.get(column, column) for column in _all_columns([])],
         )
         self.assertIn("primary_worker", EXCEL_COLUMNS)
         self.assertNotIn("verified", EXCEL_COLUMNS)
@@ -2532,13 +2884,16 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
         self.assertNotIn("current_recipient_type", EXCEL_COLUMNS)
         form_number_index = EXCEL_COLUMNS.index("form_number")
         self.assertEqual(
-            EXCEL_COLUMNS[form_number_index:form_number_index + 6],
+            EXCEL_COLUMNS[form_number_index:form_number_index + 9],
             [
                 "form_number",
                 "member_name",
                 "relationship",
                 "member_dob",
                 "national_id",
+                "kyc_account_number",
+                "kyc_account_name",
+                "kyc_bank",
                 "primary_worker",
             ],
         )
@@ -2616,7 +2971,7 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
         ).export_workbook()
         worksheet = workbook["Validation List"]
         project_options = workbook[PROJECT_OPTIONS_SHEET]
-        project_id_letter = worksheet.cell(1, EXCEL_COLUMNS.index("project_id") + 1).column_letter
+        project_id_letter = self._cell(worksheet, "project_id").column_letter
 
         self.assertTrue(worksheet.column_dimensions[project_id_letter].hidden)
         self.assertEqual(project_options.sheet_state, "hidden")
@@ -3074,7 +3429,10 @@ class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
 
     def _cell(self, worksheet, column_name, row_number=2):
         headers = [cell.value for cell in worksheet[1]]
-        return worksheet.cell(row_number, headers.index(column_name) + 1)
+        return worksheet.cell(
+            row_number,
+            headers.index(EXCEL_COLUMN_LABELS.get(column_name, column_name)) + 1,
+        )
 
     def _value(self, worksheet, column_name, row_number=2):
         return self._cell(worksheet, column_name, row_number).value
@@ -3120,6 +3478,387 @@ class UploadHardeningTest(TestCase):
             code="HH-001",
             _prefetched_objects_cache={"groupindividuals": members},
         )
+
+    def test_complete_kyc_is_submitted_only_for_an_enabled_programme(self):
+        row = self._uploaded_row(2, "member-1", True)
+        row.values.update({
+            "national_id": "NAT-001",
+            "kyc_account_number": "001234",
+            "kyc_account_name": "Ada Worker",
+            "kyc_bank": "TNM Mpamba",
+            "District": "District",
+            "TA": "TA",
+            "GVH": "GVH",
+            "Village": "Village",
+            "Micro-Catchment": "Catchment",
+            "member_gender": "Female",
+        })
+        row = replace(row, household_status="VERIFIED")
+        group = SimpleNamespace(id="group-1")
+        member = SimpleNamespace(individual=SimpleNamespace(first_name="Ada", last_name="Worker"))
+        service = HouseholdValidationUploadService(user=MagicMock())
+        service._validation_row_ids = {
+            ("batch-1", "group-1", row.row_number): "validation-row-1",
+        }
+        providers = MagicMock()
+        providers.values_list.return_value = ["TNM Mpamba"]
+
+        with (
+            patch("household_validation.services.kyc_workbook_enabled", return_value=True),
+            patch("payroll.models.PaymentProvider.objects.filter", return_value=providers),
+            patch("workflow.services.WorkflowService.get_workflows", return_value={
+                "success": True, "data": {"workflows": [MagicMock()]},
+            }),
+            patch("individual.services.IndividualImportService") as import_service,
+            patch.object(service, "_group", return_value=group),
+            patch.object(service, "_group_individual", return_value=member),
+            patch.object(service, "_open_kyc_submission_group_ids", return_value=set()),
+            patch.object(service, "_clear_kyc_correction_status") as clear_correction,
+        ):
+            import_service.return_value.import_individuals.return_value = {"success": True}
+            warnings = service._submit_workbook_kyc(
+                SimpleNamespace(pk="batch-1", json_ext={"benefit_plan_code": "pwp"}),
+                [row], {"group-1": [row]},
+            )
+
+        upload = import_service.return_value.import_individuals.call_args.args[0]
+        upload_text = upload.read().decode("utf-8")
+        self.assertIn("account_number", upload_text)
+        self.assertIn("validation_batch_id", upload_text)
+        self.assertIn("batch-1", upload_text)
+        self.assertIn("validation-row-1", upload_text)
+        clear_correction.assert_called_once_with("group-1")
+        self.assertEqual(warnings, [])
+
+    def test_saved_validation_row_id_is_available_for_kyc_linkage(self):
+        uploaded_row = self._uploaded_row(2, "member-1", True)
+        batch = SimpleNamespace(pk="batch-1")
+        saved_row = SimpleNamespace(pk="validation-row-1", group_id="group-1", save=MagicMock())
+        service = HouseholdValidationUploadService(user=MagicMock())
+        service._upload_attempt_id = "attempt-1"
+
+        with patch(
+            "household_validation.services.HouseholdValidationBatchRow",
+            return_value=saved_row,
+        ):
+            service._save_batch_row(
+                batch,
+                uploaded_row,
+                group=SimpleNamespace(id="group-1"),
+            )
+
+        self.assertEqual(
+            service._validation_row_ids[("batch-1", "group-1", uploaded_row.row_number)],
+            "validation-row-1",
+        )
+
+    def test_equal_national_id_and_account_number_blocks_kyc_submission(self):
+        row = self._uploaded_row(2, "member-1", True)
+        row.values.update({
+            "national_id": "NAT-001",
+            "kyc_account_number": "nat-001",
+            "kyc_account_name": "Ada Worker",
+            "kyc_bank": "TNM Mpamba",
+            "member_gender": "Female",
+        })
+        row = replace(row, household_status="VERIFIED")
+        service = HouseholdValidationUploadService(user=MagicMock())
+        providers = MagicMock()
+        providers.values_list.return_value = ["TNM Mpamba"]
+        member = SimpleNamespace(individual=SimpleNamespace(first_name="Ada", last_name="Worker"))
+
+        with (
+            patch("household_validation.services.kyc_workbook_enabled", return_value=True),
+            patch("payroll.models.PaymentProvider.objects.filter", return_value=providers),
+            patch("workflow.services.WorkflowService.get_workflows", return_value={
+                "success": True, "data": {"workflows": [MagicMock()]},
+            }),
+            patch("individual.services.IndividualImportService") as import_service,
+            patch.object(service, "_group", return_value=SimpleNamespace(id="group-1")),
+            patch.object(service, "_group_individual", return_value=member),
+            patch.object(service, "_open_kyc_submission_group_ids", return_value=set()),
+            patch.object(service, "_set_kyc_correction_status") as correction,
+        ):
+            warnings = service._submit_workbook_kyc(
+                SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
+                [row], {"group-1": [row]},
+            )
+
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("National ID and account number must be different", warnings[0])
+        self.assertIn("KYC details were not submitted", warnings[0])
+        import_service.return_value.import_individuals.assert_not_called()
+        correction.assert_called_once_with("group-1")
+
+    def test_duplicate_national_ids_and_account_numbers_across_households_block_kyc(self):
+        rows = []
+        rows_by_group = {}
+        for index, group_key in enumerate(("group-1", "group-2"), start=1):
+            row = self._uploaded_row(index + 1, f"member-{index}", True)
+            row.values.update({
+                "group_uuid": group_key,
+                "form_number": f"FORM-00{index}",
+                "national_id": "NAT-SHARED",
+                "kyc_account_number": "ACCOUNT-SHARED",
+                "kyc_account_name": f"Member {index}",
+                "kyc_bank": "TNM Mpamba",
+                "member_gender": "Female",
+            })
+            row = replace(row, household_status="VERIFIED")
+            rows.append(row)
+            rows_by_group[group_key] = [row]
+
+        service = HouseholdValidationUploadService(user=MagicMock())
+        providers = MagicMock()
+        providers.values_list.return_value = ["TNM Mpamba"]
+        member = SimpleNamespace(individual=SimpleNamespace(first_name="Ada", last_name="Worker"))
+
+        with (
+            patch("household_validation.services.kyc_workbook_enabled", return_value=True),
+            patch("payroll.models.PaymentProvider.objects.filter", return_value=providers),
+            patch("workflow.services.WorkflowService.get_workflows", return_value={
+                "success": True, "data": {"workflows": [MagicMock()]},
+            }),
+            patch("individual.services.IndividualImportService") as import_service,
+            patch.object(service, "_group", side_effect=lambda key: SimpleNamespace(id=key)),
+            patch.object(service, "_group_individual", return_value=member),
+            patch.object(service, "_open_kyc_submission_group_ids", return_value=set()) as open_submissions,
+            patch.object(service, "_set_kyc_correction_status") as correction,
+        ):
+            warnings = service._submit_workbook_kyc(
+                SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
+                rows,
+                rows_by_group,
+            )
+
+        self.assertEqual(len(warnings), 4)
+        self.assertTrue(any("National ID is duplicated" in warning for warning in warnings))
+        self.assertTrue(any("Account number is duplicated" in warning for warning in warnings))
+        import_service.return_value.import_individuals.assert_not_called()
+        self.assertEqual(
+            {call.args[0] for call in correction.call_args_list},
+            {"group-1", "group-2"},
+        )
+        open_submissions.assert_called_once_with({"group-1", "group-2"})
+
+    def test_partial_kyc_marks_the_household_for_correction_without_submission(self):
+        row = self._uploaded_row(2, "member-1", True)
+        row.values.update({"national_id": "NAT-001", "kyc_account_number": "001234"})
+        row = replace(row, household_status="VERIFIED")
+        service = HouseholdValidationUploadService()
+
+        with (
+            patch("household_validation.services.kyc_workbook_enabled", return_value=True),
+            patch.object(service, "_kyc_permissions_granted", return_value=True),
+            patch.object(service, "_set_kyc_correction_status") as correction,
+        ):
+            warnings = service._submit_workbook_kyc(
+                SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
+                [row], {"group-1": [row]},
+            )
+
+        correction.assert_called_once_with("group-1")
+        self.assertEqual(len(warnings), 1)
+
+    def test_kyc_is_ignored_for_programmes_not_enabled_for_kyc(self):
+        row = self._uploaded_row(2, "member-1", True)
+        row.values.update({"kyc_account_number": "001234"})
+        row = replace(row, household_status="VERIFIED")
+        service = HouseholdValidationUploadService()
+        with (
+            patch("household_validation.services.kyc_workbook_enabled", return_value=False),
+            patch.object(service, "_set_kyc_correction_status") as correction,
+        ):
+            warnings = service._submit_workbook_kyc(
+                SimpleNamespace(json_ext={"benefit_plan_code": "UMEP"}),
+                [row], {"group-1": [row]},
+            )
+        correction.assert_not_called()
+        self.assertIn("not enabled", warnings[0])
+
+    def test_kyc_typed_on_non_primary_or_unverified_row_marks_correction(self):
+        for primary, household_status in ((False, "VERIFIED"), (True, "NOT_VERIFIED")):
+            with self.subTest(primary=primary, household_status=household_status):
+                row = self._uploaded_row(2, "member-1", primary)
+                row.values.update({
+                    "national_id": "NAT-001",
+                    "kyc_account_number": "001234",
+                    "kyc_account_name": "Ada Worker",
+                    "kyc_bank": "TNM Mpamba",
+                })
+                row = replace(row, household_status=household_status)
+                service = HouseholdValidationUploadService()
+                with (
+                    patch("household_validation.services.kyc_workbook_enabled", return_value=True),
+                    patch.object(service, "_kyc_permissions_granted", return_value=True),
+                    patch.object(service, "_set_kyc_correction_status") as correction,
+                ):
+                    warnings = service._submit_workbook_kyc(
+                        SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
+                        [row], {"group-1": [row]},
+                    )
+                correction.assert_called_once_with("group-1")
+                self.assertEqual(len(warnings), 1)
+
+    def test_non_primary_kyc_is_rejected_when_primary_row_is_valid(self):
+        primary = self._uploaded_row(2, "member-1", True)
+        primary = replace(primary, household_status="VERIFIED")
+        secondary = self._uploaded_row(3, "member-2", False)
+        secondary.values.update({
+            "kyc_account_number": "001234",
+            "kyc_account_name": "Ada Worker",
+            "kyc_bank": "TNM Mpamba",
+        })
+        secondary = replace(secondary, household_status="VERIFIED")
+        service = HouseholdValidationUploadService()
+        with (
+            patch("household_validation.services.kyc_workbook_enabled", return_value=True),
+            patch.object(service, "_kyc_permissions_granted", return_value=True),
+            patch.object(service, "_set_kyc_correction_status") as correction,
+            patch("individual.services.IndividualImportService") as import_service,
+        ):
+            warnings = service._submit_workbook_kyc(
+                SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
+                [primary, secondary],
+                {"group-1": [primary, secondary]},
+            )
+        correction.assert_called_once_with("group-1")
+        import_service.assert_not_called()
+        self.assertIn("non-primary", warnings[0])
+
+    def test_blank_kyc_groups_are_not_flagged_when_uploader_lacks_kyc_rights(self):
+        blank = replace(self._uploaded_row(2, "member-1", True), household_status="VERIFIED")
+        kyc = self._uploaded_row(3, "member-2", True)
+        kyc.values["group_uuid"] = "group-2"
+        kyc.values.update({"kyc_account_number": "001234"})
+        kyc = replace(kyc, household_status="VERIFIED")
+        service = HouseholdValidationUploadService()
+        with (
+            patch("household_validation.services.kyc_workbook_enabled", return_value=True),
+            patch.object(service, "_kyc_permissions_granted", return_value=False),
+            patch.object(service, "_set_kyc_correction_status") as correction,
+        ):
+            warnings = service._submit_workbook_kyc(
+                SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
+                [blank, kyc],
+                {"group-1": [blank], "group-2": [kyc]},
+            )
+        correction.assert_not_called()
+        self.assertIn("Household FORM-001", warnings[0])
+
+    def test_existing_open_kyc_submission_skips_duplicate_with_warning(self):
+        row = self._uploaded_row(2, "member-1", True)
+        row.values.update({
+            "national_id": "NAT-001",
+            "kyc_account_number": "001234",
+            "kyc_account_name": "Ada Worker",
+            "kyc_bank": "TNM Mpamba",
+        })
+        row = replace(row, household_status="VERIFIED")
+        service = HouseholdValidationUploadService()
+        member = SimpleNamespace(individual=SimpleNamespace(first_name="Ada", last_name="Worker"))
+        with (
+            patch("household_validation.services.kyc_workbook_enabled", return_value=True),
+            patch.object(service, "_kyc_permissions_granted", return_value=True),
+            patch.object(service, "_group", return_value=SimpleNamespace(id="group-1")),
+            patch.object(service, "_group_individual", return_value=member),
+            patch.object(
+                service,
+                "_open_kyc_submission_group_ids",
+                return_value={"group-1"},
+            ),
+            patch.object(service, "_set_kyc_correction_status") as correction,
+            patch("individual.services.IndividualImportService") as import_service,
+        ):
+            warnings = service._submit_workbook_kyc(
+                SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
+                [row], {"group-1": [row]},
+            )
+        correction.assert_not_called()
+        import_service.assert_not_called()
+        self.assertIn("already awaiting resolution", warnings[0])
+
+    def test_blank_primary_name_marks_only_that_record_for_correction(self):
+        row = self._uploaded_row(2, "member-1", True)
+        row.values.update({
+            "national_id": "NAT-001",
+            "kyc_account_number": "001234",
+            "kyc_account_name": "Ada Worker",
+            "kyc_bank": "TNM Mpamba",
+        })
+        row = replace(row, household_status="VERIFIED")
+        service = HouseholdValidationUploadService()
+        member = SimpleNamespace(individual=SimpleNamespace(first_name=" ", last_name="Worker"))
+        with (
+            patch("household_validation.services.kyc_workbook_enabled", return_value=True),
+            patch.object(service, "_kyc_permissions_granted", return_value=True),
+            patch.object(service, "_group", return_value=SimpleNamespace(id="group-1")),
+            patch.object(service, "_group_individual", return_value=member),
+            patch.object(service, "_set_kyc_correction_status") as correction,
+        ):
+            warnings = service._submit_workbook_kyc(
+                SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
+                [row], {"group-1": [row]},
+            )
+        correction.assert_called_once_with("group-1")
+        self.assertIn("first or last name is missing", warnings[0])
+
+    def test_kyc_submission_exception_is_isolated_after_validation_commit(self):
+        row = self._uploaded_row(2, "member-1", True)
+        row.values.update({
+            "national_id": "NAT-001",
+            "kyc_account_number": "001234",
+            "kyc_account_name": "Ada Worker",
+            "kyc_bank": "TNM Mpamba",
+        })
+        row = replace(row, household_status="VERIFIED")
+        blank_row = self._uploaded_row(3, "member-2", False)
+        blank_row.values["group_uuid"] = "group-2"
+        blank_row.values["form_number"] = "FORM-002"
+        blank_row = replace(blank_row, household_status="VERIFIED")
+        service = HouseholdValidationUploadService(user=MagicMock())
+        member = SimpleNamespace(individual=SimpleNamespace(first_name="Ada", last_name="Worker"))
+        with (
+            patch("household_validation.services.kyc_workbook_enabled", return_value=True),
+            patch.object(service, "_kyc_permissions_granted", return_value=True),
+            patch.object(service, "_group", return_value=SimpleNamespace(id="group-1")),
+            patch.object(service, "_group_individual", return_value=member),
+            patch.object(service, "_open_kyc_submission_group_ids", return_value=set()),
+            patch.object(service, "_active_kyc_provider_names", return_value={"TNM Mpamba"}),
+            patch("workflow.services.WorkflowService.get_workflows", side_effect=RuntimeError("workflow unavailable")),
+            patch.object(service, "_set_kyc_correction_status") as correction,
+        ):
+            warnings = service._submit_workbook_kyc(
+                SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
+                [row, blank_row], {"group-1": [row], "group-2": [blank_row]},
+            )
+        correction.assert_not_called()
+        self.assertIn("processing error", warnings[0])
+
+    def test_missing_payment_providers_warn_without_marking_household_for_correction(self):
+        row = self._uploaded_row(2, "member-1", True)
+        row.values.update({
+            "national_id": "NAT-001", "kyc_account_number": "001234",
+            "kyc_account_name": "Ada Worker", "kyc_bank": "TNM Mpamba",
+        })
+        row = replace(row, household_status="VERIFIED")
+        service = HouseholdValidationUploadService()
+        member = SimpleNamespace(individual=SimpleNamespace(first_name="Ada", last_name="Worker"))
+        with (
+            patch("household_validation.services.kyc_workbook_enabled", return_value=True),
+            patch.object(service, "_kyc_permissions_granted", return_value=True),
+            patch.object(service, "_group", return_value=SimpleNamespace(id="group-1")),
+            patch.object(service, "_group_individual", return_value=member),
+            patch.object(service, "_open_kyc_submission_group_ids", return_value=set()),
+            patch.object(service, "_active_kyc_provider_names", return_value=None),
+            patch.object(service, "_set_kyc_correction_status") as correction,
+        ):
+            warnings = service._submit_workbook_kyc(
+                SimpleNamespace(json_ext={"benefit_plan_code": "PWP"}),
+                [row], {"group-1": [row]},
+            )
+        correction.assert_not_called()
+        self.assertIn("no active payment providers", warnings[0])
 
     def test_configured_national_id_requirement_accepts_stored_individual_id(self):
         row = self._uploaded_row(2, "member-1", True)

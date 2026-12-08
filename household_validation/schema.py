@@ -315,6 +315,7 @@ class Query(graphene.ObjectType):
             Q(status__in=(HouseholdValidationBatchRow.Status.REJECTED, HouseholdValidationBatchRow.Status.ERROR))
             | Q(json_ext__household_status=NOT_VERIFIED)
             | Q(json_ext__participant_status=NOT_VERIFIED)
+            | Q(json_ext__has_key="kyc_warnings")
         )
         queryset = HouseholdValidationBatchRow.objects.filter(
             batch_id=kwargs["batch_id"],

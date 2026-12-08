@@ -4,13 +4,16 @@ Imports are deliberately local: household validation is also installed in
 deployments where the shared access-control feature is disabled.
 """
 
+from django.apps import apps
 from django.core.exceptions import PermissionDenied, ValidationError
 
 
 def access_control_enabled():
-    from social_protection.benefit_plan_access import benefit_plan_access_control_enabled
+    if not apps.is_installed("social_protection"):
+        return False
+    from social_protection.apps import SocialProtectionConfig
 
-    return benefit_plan_access_control_enabled()
+    return bool(SocialProtectionConfig.enable_benefit_plan_access_control)
 
 
 def resolve_benefit_plan(benefit_plan_code, user):

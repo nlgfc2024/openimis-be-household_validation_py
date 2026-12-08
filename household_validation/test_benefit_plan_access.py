@@ -10,7 +10,7 @@ from django.apps import apps
 from django.core.exceptions import PermissionDenied
 from django.core.signing import Signer
 from django.db import connection
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from openpyxl import Workbook
 
@@ -22,6 +22,7 @@ from social_protection.apps import SocialProtectionConfig
 from social_protection.models import BenefitPlan, UserBenefitPlanAccess
 
 from household_validation.benefit_plan_access import (
+    access_control_enabled,
     filter_batches,
     require_batch_access,
     resolve_benefit_plan,
@@ -37,6 +38,26 @@ from household_validation.services import (
     EligibleHouseholdSelectionService, HouseholdValidationProjectLookupService, HouseholdValidationUploadService,
 )
 from household_validation.upload import REQUIRED_UPLOAD_COLUMNS, VALIDATION_LIST_SHEET
+
+
+class HouseholdValidationAccessFlagTests(SimpleTestCase):
+    def test_reads_social_protection_access_control_flag(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                with patch.object(SocialProtectionConfig, "enable_benefit_plan_access_control", enabled):
+                    self.assertEqual(access_control_enabled(), enabled)
+
+    def test_access_control_is_disabled_without_social_protection(self):
+        with patch("household_validation.benefit_plan_access.apps.is_installed", return_value=False):
+            self.assertFalse(access_control_enabled())
+
+    def test_programmes_load_when_access_control_is_disabled(self):
+        with patch.object(SocialProtectionConfig, "enable_benefit_plan_access_control", False):
+            with patch.object(HouseholdValidationConfig, "program_eligibility_rules", {"UPG": {}}):
+                self.assertEqual(
+                    [item["benefit_plan_code"] for item in configured_programmes()],
+                    ["UPG"],
+                )
 
 
 @override_settings(ROW_SECURITY=False)
