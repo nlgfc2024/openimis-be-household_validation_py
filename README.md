@@ -349,6 +349,8 @@ member_min_age
 member_max_age
 priority_flag
 require_primary_worker_national_id
+prefill_primary_worker
+excluded_export_columns
 ```
 
 `requires_primary_worker` is an optional JSON boolean for household programmes.
@@ -392,6 +394,31 @@ PWP enables `require_primary_worker_national_id` by default. A selected primary
 worker must therefore have a national ID either in the uploaded workbook or
 already on their Individual record. Other programmes keep the previous behavior
 unless the rule is explicitly set to `true`.
+
+#### Workbook options
+
+Two optional rule keys shape a household programme's validation workbook. Both
+default to the existing behaviour.
+
+- `prefill_primary_worker` (boolean): export `primary_worker` as `YES` for
+  members whose `GroupIndividual.json_ext.primary_worker` is truthy, instead of
+  leaving it blank. Use it when the source already named the worker (e.g. RMEP
+  from PWP). The field officer can still change it.
+- `excluded_export_columns` (list): display-only columns left out of the
+  workbook. Allowed: `relationship`, `marital_status`, `disability`,
+  `fit_for_work`, `pmt_score`, `project` (which also drops the hidden
+  `project_id`). Uploads of that programme's batches do not require them, and
+  the protected-field check skips them.
+
+```json
+"RMEP": {
+    "requires_data_source": "PWP",
+    "requires_primary_worker": true,
+    "priority_flag": "business_experience",
+    "prefill_primary_worker": true,
+    "excluded_export_columns": ["relationship", "marital_status", "fit_for_work", "pmt_score", "project"]
+}
+```
 
 An instance-level `program_eligibility_rules.PWP` setting replaces the complete
 PWP default rule; it is not merged field by field. Deployments with a saved PWP

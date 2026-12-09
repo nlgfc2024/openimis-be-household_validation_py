@@ -7,7 +7,7 @@ from django.utils import timezone
 
 from household_validation.apps import HouseholdValidationConfig, kyc_workbook_enabled
 from household_validation.benefit_plan_access import access_control_enabled
-from household_validation.excel import ExcelValidationListExporter
+from household_validation.excel import ExcelValidationListExporter, excluded_export_columns
 from household_validation.gql_permissions import require_permissions
 from household_validation.models import HouseholdValidationBatch, HouseholdValidationBatchRow
 from household_validation.individual_lists import IndividualValidationListService
@@ -325,6 +325,8 @@ class GenerateHouseholdValidationListMutation(graphene.Mutation):
             ),
             kyc_enabled=kyc_enabled,
             payment_providers=payment_providers,
+            excluded_columns=excluded_export_columns(resolved_rule),
+            prefill_primary_worker=bool(resolved_rule.get("prefill_primary_worker")),
         ).export_bytes()
         file_name = f"household_validation_{batch.id}.xlsx"
         return HouseholdValidationGenerateResultGQLType(

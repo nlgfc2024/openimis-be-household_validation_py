@@ -10,6 +10,7 @@ from openpyxl import load_workbook
 
 from household_validation.benefit_plan_access import access_control_enabled
 from household_validation.excel import (
+    excluded_export_columns,
     EXCEL_COLUMNS,
     EXCEL_COLUMN_LABELS,
     PROJECT_OPTIONS_SHEET,
@@ -76,6 +77,7 @@ class UploadedValidationRow:
     business_updates: dict = field(default_factory=dict)
     participant_status: str | None = None
     household_status: str | None = None
+    excluded_columns: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -181,12 +183,6 @@ def parse_validation_workbook(file_or_bytes, user=None):
         headers = _read_headers(worksheet, extra_columns)
     except ValueError as exc:
         return WorkbookParseResult(errors=[str(exc)])
-    missing_columns = [column for column in REQUIRED_UPLOAD_COLUMNS if column not in headers]
-    if missing_columns:
-        return WorkbookParseResult(
-            errors=[f"Missing required columns: {', '.join(missing_columns)}"]
-        )
-
     batch_ids = (
         cells[headers["batch_id"] - 1]
         for cells in worksheet.iter_rows(min_row=2, values_only=True)
@@ -201,6 +197,15 @@ def parse_validation_workbook(file_or_bytes, user=None):
             headers = _read_headers(worksheet, extra_columns)
         except ValueError as exc:
             return WorkbookParseResult(errors=[str(exc)])
+    excluded_columns = _programme_excluded_columns(metadata)
+    missing_columns = [
+        column for column in REQUIRED_UPLOAD_COLUMNS
+        if column not in headers and column not in excluded_columns
+    ]
+    if missing_columns:
+        return WorkbookParseResult(
+            errors=[f"Missing required columns: {', '.join(missing_columns)}"]
+        )
 
     project_options = _read_project_options(workbook)
     rows = []
@@ -261,6 +266,7 @@ def parse_validation_workbook(file_or_bytes, user=None):
             project_id=project_id,
             notes=_clean(values.get("validation_notes")),
             business_updates=business_updates,
+            excluded_columns=excluded_columns,
         )
         if row_errors:
             errors.extend(row_errors)
@@ -431,6 +437,19 @@ def _validate_structural_values(row_number, values):
     return errors
 
 
+def _programme_excluded_columns(batch_metadata):
+    """Columns the batch's programme leaves out of its workbook (none for an unknown batch)."""
+    from household_validation.programmes import resolve_programme_rule
+
+    if "benefit_plan_code" not in batch_metadata:
+        return frozenset()
+    try:
+        rule = resolve_programme_rule(batch_metadata["benefit_plan_code"] or None)
+    except ValidationError:
+        return frozenset()
+    return excluded_export_columns(rule)
+
+
 def _is_blank_row(values):
     return all(value in (None, "") for value in values.values())
 
@@ -537,6 +556,8 @@ def member_structural_errors(uploaded_row, group_individual, group=None):
         "household_wealth_quintile",
     }
     for column, expected_value in expected.items():
+        if column in uploaded_row.excluded_columns:
+            continue
         uploaded_value = uploaded_row.values.get(column)
         if expected_value in (None, ""):
             continue
