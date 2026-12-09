@@ -2532,6 +2532,33 @@ class ValidationUploadParserTest(LegacyBusinessColumnsTestMixin, TestCase):
 
 
 class ExcelValidationListExporterTest(LegacyBusinessColumnsTestMixin, TestCase):
+    def test_export_uses_ui_017_header_labels(self):
+        expected_labels = {
+            "form_number": "Form number",
+            "member_name": "Name",
+            "relationship": "Relationship to household head",
+            "member_dob": "Date of birth",
+            "primary_worker": "Primary worker",
+            "member_gender": "Gender",
+            "member_age": "Age",
+            "marital_status": "Marital status",
+            "fit_for_work": "Fit for work",
+            "pmt_score": "PMT score",
+            "validation_notes": "Validation notes",
+            "participant_status": "Participant status",
+            "household_status": "Household status",
+            "batch_id": "Batch ID",
+            "group_uuid": "Household ID",
+            "member_uuid": "Member ID",
+            "row_type": "Record type",
+            "project_id": "Project ID",
+        }
+
+        self.assertEqual(
+            {column: EXCEL_COLUMN_LABELS[column] for column in expected_labels},
+            expected_labels,
+        )
+
     def test_export_highlights_blank_national_id_only_when_programme_requires_it(self):
         workbook = ExcelValidationListExporter(
             self._selection_result(member_count=2),

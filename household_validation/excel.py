@@ -76,6 +76,24 @@ EXCEL_COLUMNS = [
 # Keep the persisted/import key stable while presenting the requested name to
 # field staff in the validation workbook.
 EXCEL_COLUMN_LABELS = {
+    "form_number": "Form number",
+    "member_name": "Name",
+    "relationship": "Relationship to household head",
+    "member_dob": "Date of birth",
+    "primary_worker": "Primary worker",
+    "member_gender": "Gender",
+    "member_age": "Age",
+    "marital_status": "Marital status",
+    "fit_for_work": "Fit for work",
+    "pmt_score": "PMT score",
+    "validation_notes": "Validation notes",
+    PARTICIPANT_STATUS_COLUMN: "Participant status",
+    HOUSEHOLD_STATUS_COLUMN: "Household status",
+    "batch_id": "Batch ID",
+    "group_uuid": "Household ID",
+    "member_uuid": "Member ID",
+    "row_type": "Record type",
+    "project_id": "Project ID",
     "household_wealth_quintile": "household_classification",
 }
 
