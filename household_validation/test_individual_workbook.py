@@ -1,9 +1,7 @@
 """Saved-list and workbook contracts, including snapshot drift and tampering."""
 import base64
-import json
 from copy import deepcopy
 from io import BytesIO
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
 from uuid import uuid4
@@ -663,26 +661,41 @@ class IndividualWorkbookTests(TestCase):
         with self.assertRaisesMessage(ValidationError, "ambiguous"):
             resolve_individual_column_order(self.custom_order(), columns, DISPLAY_FIELDS)
 
-    def test_umep_uat_049_configuration_places_all_40_columns_and_roundtrips(self):
-        config = json.loads((Path(__file__).resolve().parent
-                             / "configuration_examples/umep-validation-uat-049.config.json").read_text())
-        code = "202625818"
+    def test_full_40_column_order_places_assessment_details_and_roundtrips(self):
+        fields = [*deepcopy(DISPLAY_FIELDS),
+                  {"column_name": "Business address", "json_ext_key": "address"},
+                  {"column_name": "Business GPS location", "json_ext_key": "gps"}]
+        assessment = [*deepcopy(COLUMNS), *[
+            {"key": f"assessment_check_{number}", "column_name": f"Assessment check {number}",
+             "target_individual_json_ext_key": f"assessment_check_{number}",
+             "type": "select", "options": ["Yes", "No"], "required": True}
+            for number in range(1, 20)
+        ]]
+        details = [
+            {"key": key, "column_name": name, "target_individual_json_ext_key": key,
+             "type": "text", "required": True}
+            for key, name in (("assessor_name", "Assessor name"),
+                              ("assessor_designation", "Assessor designation"),
+                              ("assessment_date", "Assessment date"))
+        ]
+        columns = [*assessment, *details]
+        order = [*BASE_COLUMNS[:5], *(col["column_name"] for col in fields[:5]),
+                 *(col["key"] for col in assessment), *(col["column_name"] for col in fields[5:]),
+                 *(col["key"] for col in details), "validation_notes", "decision"]
         with patch.object(HouseholdValidationConfig, "individual_workbook_fields",
-                          {"UMEP": config["individual_workbook_fields"][code]}), patch.object(
-            HouseholdValidationConfig, "program_specific_export_columns",
-            {"UMEP": config["program_specific_export_columns"][code]},
+                          {"UMEP": fields}), patch.object(
+            HouseholdValidationConfig, "program_specific_export_columns", {"UMEP": columns},
         ), patch.object(HouseholdValidationConfig, "individual_workbook_column_order",
-                        {"UMEP": config["individual_workbook_column_order"][code]}):
+                        {"UMEP": order}):
             _, content = self.generate(target_count=1)
         workbook = self.workbook(content)
         sheet = workbook[INDIVIDUAL_SHEET]
         self.assertEqual(sheet.max_column, 40)
-        expected = {"K1": "Applicant is a youth aged 18-35",
-                    "AC1": config["program_specific_export_columns"][code][18]["column_name"],
-                    "AG1": "Verified availability of stable market",
+        expected = {"K1": "Turnover", "L1": "Owns business", "M1": "Business kind", "N1": "Description",
+                    "O1": "Assessment check 1", "AG1": "Assessment check 19",
                     "AH1": "Business address", "AI1": "Business GPS location",
-                    "AJ1": "Determination approved by (name)", "AK1": "Approver designation / committee",
-                    "AL1": "Approval date (YYYY-MM-DD)", "AM1": "validation_notes", "AN1": "decision"}
+                    "AJ1": "Assessor name", "AK1": "Assessor designation", "AL1": "Assessment date",
+                    "AM1": "validation_notes", "AN1": "decision"}
         for coordinate, name in expected.items():
             self.assertEqual(sheet[coordinate].value, name)
         self.assertTrue(sheet["AH2"].protection.locked)
@@ -695,6 +708,17 @@ class IndividualWorkbookTests(TestCase):
         self.assertFalse(parsed.errors)
         self.assertFalse(parsed.rows[0].errors)
         self.assertEqual(parsed.rows[0].notes, "Site visit incomplete")
+        self.edit(workbook, decision="VERIFIED", Turnover=25, **{
+            "Owns business": "No", "Assessor name": "Example assessor",
+            "Assessor designation": "Example designation", "Assessment date": "2026-12-09",
+            **{f"Assessment check {number}": "Yes" for number in range(1, 20)},
+        })
+        parsed = self.service.parse(self.serialise(workbook))
+        self.assertFalse(parsed.errors)
+        self.assertFalse(parsed.rows[0].errors)
+        self.assertEqual(parsed.rows[0].updates["turnover"], 25)
+        self.assertEqual(parsed.rows[0].updates["assessor_name"], "Example assessor")
+        self.assertEqual(parsed.rows[0].updates["assessment_check_19"], "Yes")
 
     def test_invalid_display_fields_fail_before_issuing_a_list(self):
         for fields in ({}, [{"column_name": "City"}], [{"column_name": "City", "location_type": "X"}],

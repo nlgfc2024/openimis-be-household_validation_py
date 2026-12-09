@@ -703,9 +703,8 @@ When changing the configured field set, update its complete order in the same sa
 An absent programme entry retains the existing order: identity, display fields,
 Decision, notes, then assessment fields. An empty list is an error.
 
-The [complete UMEP UAT-049 configuration](household_validation/configuration_examples/umep-validation-uat-049.config.json)
-preserves the original rules and field definitions for plan `202625818` and adds
-this setting. Its 40 columns place identity/residence in A–J, assessment answers
+The deployment-specific [UMEP UAT-049 configuration](https://github.com/nlgfc2024/coremis-configs/blob/mw/develop/household_validation/umep.household_validation.config.json)
+is maintained separately in `coremis-configs`. Its 40-column order places identity/residence in A–J, assessment answers
 in K–AG, Business address in AH, Business GPS location in AI, the existing name,
 designation and date fields in AJ–AL, notes in AM and Decision in AN. The existing
 `dd_approver_*` labels/targets are preserved; UAT's assessor terminology does not
