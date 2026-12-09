@@ -186,7 +186,7 @@ class IndividualValidationListExporter(ExcelValidationListExporter):
             # Blank answers must remain editable for NOT_VERIFIED decisions.
             # Parsing enforces required fields for VERIFIED against the snapshot.
             self._apply_extra_column_validation(sheet, {**col, "required": False}, maximum)
-        self._apply_protection(sheet)
+        sheet.protection.enable()
         self._autosize_columns(sheet)
         for header in ("batch_id", "individual_uuid"):
             sheet.column_dimensions[self._column_letter(header)].hidden = True
