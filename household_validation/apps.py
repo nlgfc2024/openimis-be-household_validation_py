@@ -159,6 +159,9 @@ DEFAULT_CONFIG = {
     # Programme codes allowed to collect KYC in household workbooks. Other
     # programme exports retain their existing shape unless opted in here.
     "kyc_workbook_programmes": [],
+    # Complete per-programme Excel order: base names, display column_name,
+    # and editable column key. Omitted programmes retain the legacy layout.
+    "individual_workbook_column_order": {},
     "program_specific_export_columns": {
         "PWP": [
             {
@@ -223,6 +226,7 @@ class HouseholdValidationConfig(AppConfig):
     program_specific_export_columns = None
     individual_workbook_fields = None
     kyc_workbook_programmes = None
+    individual_workbook_column_order = None
     export_column_options_overrides = None
 
     @classmethod
@@ -230,7 +234,9 @@ class HouseholdValidationConfig(AppConfig):
         """
         Load config fields that match current AppConfig class fields.
         """
-        from household_validation.programmes import individual_workbook_fields, programme_rules
+        from household_validation.programmes import (
+            individual_workbook_fields, programme_rules, validate_workbook_column_orders,
+        )
 
         if "program_eligibility_rules" in cfg:
             programme_rules(cfg["program_eligibility_rules"])
@@ -238,6 +244,10 @@ class HouseholdValidationConfig(AppConfig):
             individual_workbook_fields(cfg["individual_workbook_fields"])
         if "kyc_workbook_programmes" in cfg:
             cfg = {**cfg, "kyc_workbook_programmes": kyc_workbook_programmes(cfg["kyc_workbook_programmes"])}
+        if set(cfg) & {"individual_workbook_column_order", "individual_workbook_fields", "program_specific_export_columns"}:
+            effective = {key: getattr(cls, key, None) if getattr(cls, key, None) is not None else value
+                         for key, value in DEFAULT_CONFIG.items()}
+            validate_workbook_column_orders({**effective, **cfg})
         stale_keys = [key for key in RETIRED_CONFIG_KEYS if key in cfg]
         if stale_keys:
             logger.warning(
@@ -259,7 +269,9 @@ class HouseholdValidationConfig(AppConfig):
 
     def _validate_module_config(self, instance):
         """Reject invalid rules on save, before the next application restart."""
-        from household_validation.programmes import individual_workbook_fields, programme_rules
+        from household_validation.programmes import (
+            individual_workbook_fields, programme_rules, validate_workbook_column_orders,
+        )
 
         saved = instance._cfg
         if not isinstance(saved, dict):
@@ -269,6 +281,7 @@ class HouseholdValidationConfig(AppConfig):
             programme_rules(config["program_eligibility_rules"])
             individual_workbook_fields(config["individual_workbook_fields"])
             kyc_workbook_programmes(config["kyc_workbook_programmes"])
+            validate_workbook_column_orders(config)
         except ValidationError as exc:
             raise ValidationError({"config": exc.messages}) from exc
 

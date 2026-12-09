@@ -12,6 +12,7 @@ setup(
     version='1.0.0',
     packages=find_packages(),
     include_package_data=True,
+    package_data={'household_validation': ['configuration_examples/*.json']},
     license='GNU AGPL v3',
     description='The openIMIS Backend household_validation reference module.',
     long_description=README,

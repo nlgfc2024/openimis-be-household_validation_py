@@ -8,6 +8,7 @@ from zipfile import BadZipFile
 from django.core.exceptions import ValidationError
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, Protection
+from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.worksheet.datavalidation import DataValidation
 
@@ -32,6 +33,38 @@ def normalise_header(value):
 def workbook_base_columns(batch):
     fields = batch.json_ext["display_fields"]
     return [*BASE_COLUMNS[:5], *(col["column_name"] for col in fields), *BASE_COLUMNS[5:]]
+
+
+def resolve_individual_column_order(order, columns, display_fields):
+    """Resolve a complete order of base names, display names and answer keys."""
+    validate_individual_columns(columns, display_fields)
+    entries = [(name, name) for name in BASE_COLUMNS]
+    entries.extend((col["column_name"], col["column_name"]) for col in display_fields)
+    entries.extend((col["key"], col["column_name"]) for col in columns)
+    registry = dict(entries)
+    if len(registry) != len(entries):
+        raise ValidationError("Individual workbook column order identifiers are ambiguous.")
+    if (not isinstance(order, list) or any(not isinstance(key, str) for key in order)
+            or len(order) != len(registry) or len(set(order)) != len(order)
+            or set(order) != set(registry)):
+        missing = sorted(set(registry) - {key for key in order if isinstance(key, str)}) if isinstance(order, list) else []
+        raise ValidationError(
+            "Individual workbook column order must list every base name, display column_name and "
+            f"editable column key exactly once, without unknown entries. Missing: {', '.join(missing)}"
+        )
+    return [registry[key] for key in order]
+
+
+def workbook_columns(batch):
+    """Old batches keep their original layout; new batches use saved headers."""
+    expected = workbook_base_columns(batch) + [col["column_name"] for col in batch.json_ext["columns"]]
+    if "column_order" not in batch.json_ext:
+        return expected
+    order = batch.json_ext["column_order"]
+    if (not isinstance(order, list) or any(not isinstance(name, str) for name in order)
+            or len(order) != len(expected) or set(order) != set(expected)):
+        raise ValidationError("Invalid saved individual workbook column order.")
+    return list(order)
 
 
 def validate_display_fields(fields):
@@ -112,7 +145,7 @@ class IndividualValidationListExporter(ExcelValidationListExporter):
         self.rows = rows
         self.availability = availability or {}
         self.additional_columns = batch.json_ext["columns"]
-        self.columns = workbook_base_columns(batch) + [col["column_name"] for col in self.additional_columns]
+        self.columns = workbook_columns(batch)
         self._column_by_key = {col["key"]: col for col in self.additional_columns}
         self._select_ranges = {}
         self._extra_unavailable_range = None
@@ -157,7 +190,12 @@ class IndividualValidationListExporter(ExcelValidationListExporter):
         self._autosize_columns(sheet)
         for header in ("batch_id", "individual_uuid"):
             sheet.column_dimensions[self._column_letter(header)].hidden = True
-        sheet.freeze_panes = "C2"
+        leading_hidden = 0
+        for header in self.columns:
+            if header not in ("batch_id", "individual_uuid"):
+                break
+            leading_hidden += 1
+        sheet.freeze_panes = f"{get_column_letter(leading_hidden + 1)}2"
         sheet.auto_filter.ref = sheet.dimensions
         return workbook
 
@@ -229,7 +267,7 @@ def parse_individual_validation_workbook(workbook, batch):
             raise ValidationError(f"Missing worksheet: {INDIVIDUAL_SHEET}")
         columns = batch.json_ext["columns"]
         base_columns = workbook_base_columns(batch)
-        expected = base_columns + [col["column_name"] for col in columns]
+        expected = workbook_columns(batch)
         canonical = {normalise_header(name): name for name in expected}
         sheet = workbook[INDIVIDUAL_SHEET]
         headers = {}
