@@ -23,6 +23,7 @@ from household_validation.individual_selection import EligibleIndividualSelectio
 from household_validation.individual_snapshots import iter_selection, selection_rows
 from household_validation.individual_workbook import (
     BASE_COLUMNS, INDIVIDUAL_SHEET, METADATA_SHEET, IndividualValidationListExporter, validate_individual_columns,
+    resolve_individual_column_order,
 )
 from household_validation.models import HouseholdValidationBatch, HouseholdValidationBatchRow
 from household_validation.schema import Mutation, Query
@@ -61,6 +62,7 @@ class IndividualWorkbookTests(TestCase):
             ("program_specific_export_columns", {"UMEP": deepcopy(COLUMNS)}),
             ("export_column_options_overrides", {}),
             ("individual_workbook_fields", {"UMEP": deepcopy(DISPLAY_FIELDS)}),
+            ("individual_workbook_column_order", {}),
         ):
             context = patch.object(HouseholdValidationConfig, key, deepcopy(value))
             context.start()
@@ -573,6 +575,150 @@ class IndividualWorkbookTests(TestCase):
         self.assertEqual([cell.value for cell in self.workbook(content)[INDIVIDUAL_SHEET][1]],
                          [*BASE_COLUMNS, *(col["column_name"] for col in COLUMNS)])
         self.assertFalse(self.service.parse(content).errors)
+
+    @staticmethod
+    def custom_order():
+        return [*BASE_COLUMNS[:5], *(col["column_name"] for col in DISPLAY_FIELDS),
+                *(col["key"] for col in COLUMNS), "validation_notes", "decision"]
+
+    def test_custom_order_roundtrips_and_is_saved_for_preview_and_reexport(self):
+        order = self.custom_order()
+        expected = resolve_individual_column_order(order, COLUMNS, DISPLAY_FIELDS)
+        with patch.object(HouseholdValidationConfig, "individual_workbook_column_order", {" umep ": order}):
+            batch, workbook = self.submitted_workbook(validation_notes="Checked")
+        batch.refresh_from_db()
+        self.assertEqual(batch.json_ext["column_order"], expected)
+        self.assertEqual([cell.value for cell in workbook[INDIVIDUAL_SHEET][1]], expected)
+        self.assertEqual(self.service.preview(batch.pk)["column_order"], expected)
+        with patch.object(HouseholdValidationConfig, "individual_workbook_column_order", {"UMEP": order[::-1]}):
+            _, exported = self.service.export(batch.pk)
+            parsed = self.service.parse(self.serialise(workbook))
+        self.assertEqual([cell.value for cell in self.workbook(exported)[INDIVIDUAL_SHEET][1]], expected)
+        self.assertFalse(parsed.errors)
+        self.assertFalse(parsed.rows[0].errors)
+        self.assertEqual(parsed.rows[0].updates["turnover"], 25)
+        self.assertEqual(parsed.rows[0].notes, "Checked")
+        sheet = workbook[INDIVIDUAL_SHEET]
+        decision = next(rule for rule in sheet.data_validations.dataValidation
+                        if rule.formula1 == '"VERIFIED,NOT_VERIFIED"')
+        self.assertIn(sheet.cell(2, len(expected)).coordinate, decision)
+
+    def test_arbitrary_order_keeps_hidden_identities_and_protection_on_correct_columns(self):
+        order = self.custom_order()[::-1]
+        with patch.object(HouseholdValidationConfig, "individual_workbook_column_order", {"UMEP": order}):
+            batch, workbook = self.submitted_workbook()
+        sheet = workbook[INDIVIDUAL_SHEET]
+        headers = {cell.value: cell.column_letter for cell in sheet[1]}
+        self.assertEqual(sheet.freeze_panes, "A2")
+        for name in ("batch_id", "individual_uuid"):
+            self.assertTrue(sheet.column_dimensions[headers[name]].hidden)
+        self.assertTrue(sheet[f'{headers["first_name"]}2'].protection.locked)
+        self.assertFalse(sheet[f'{headers["Turnover"]}2'].protection.locked)
+        parsed = self.service.parse(self.serialise(workbook))
+        self.assertFalse(parsed.errors)
+        self.assertFalse(parsed.rows[0].errors)
+
+    def test_legacy_batch_order_does_not_follow_new_configuration(self):
+        batch, content = self.generate(target_count=1)
+        # Historical batches have no column_order snapshot.
+        self.assertNotIn("column_order", batch.json_ext)
+        with patch.object(HouseholdValidationConfig, "individual_workbook_column_order", {"UMEP": self.custom_order()}):
+            _, exported = self.service.export(batch.pk)
+            self.assertFalse(self.service.parse(content).errors)
+        self.assertEqual(list(self.workbook(content)[INDIVIDUAL_SHEET].values),
+                         list(self.workbook(exported)[INDIVIDUAL_SHEET].values))
+
+    def test_invalid_orders_fail_before_issuing_a_list(self):
+        order = self.custom_order()
+        for invalid in ([], order[:-1], order + [order[0]], order[:-1] + ["unknown"],
+                        order[:-1] + [123], order[:-1] + [[]], "decision"):
+            with self.subTest(order=invalid), patch.object(
+                HouseholdValidationConfig, "individual_workbook_column_order", {"UMEP": invalid},
+            ), self.assertRaises(ValidationError):
+                self.generate()
+        self.assertFalse(HouseholdValidationBatch.objects.exists())
+
+    def test_invalid_orders_are_rejected_on_configuration_load_and_save(self):
+        from django.apps import apps
+
+        app = apps.get_app_config("household_validation")
+        schema = {"individual_workbook_fields": {"UMEP": DISPLAY_FIELDS},
+                  "program_specific_export_columns": {"UMEP": COLUMNS}}
+        order = self.custom_order()
+        for value in (None, [], {"": order}, {"UMEP": order, "umep": order},
+                      {"UMEP": []}, {"UMEP": order[:-1]}, {"UMEP": order + ["unknown"]},
+                      {"UMEP": order + [order[0]]}, {"UMEP": [None]}, {"UMEP": [[]]}):
+            config = {**schema, "individual_workbook_column_order": value}
+            with self.subTest(order=value):
+                with self.assertRaises(ValidationError):
+                    HouseholdValidationConfig._load_config(config)
+                with self.assertRaises(ValidationError):
+                    app._validate_module_config(SimpleNamespace(_cfg=config))
+
+    def test_ambiguous_order_identifiers_are_rejected(self):
+        columns = deepcopy(COLUMNS)
+        columns[0]["key"] = "first_name"
+        with self.assertRaisesMessage(ValidationError, "ambiguous"):
+            resolve_individual_column_order(self.custom_order(), columns, DISPLAY_FIELDS)
+
+    def test_full_40_column_order_places_assessment_details_and_roundtrips(self):
+        fields = [*deepcopy(DISPLAY_FIELDS),
+                  {"column_name": "Business address", "json_ext_key": "address"},
+                  {"column_name": "Business GPS location", "json_ext_key": "gps"}]
+        assessment = [*deepcopy(COLUMNS), *[
+            {"key": f"assessment_check_{number}", "column_name": f"Assessment check {number}",
+             "target_individual_json_ext_key": f"assessment_check_{number}",
+             "type": "select", "options": ["Yes", "No"], "required": True}
+            for number in range(1, 20)
+        ]]
+        details = [
+            {"key": key, "column_name": name, "target_individual_json_ext_key": key,
+             "type": "text", "required": True}
+            for key, name in (("assessor_name", "Assessor name"),
+                              ("assessor_designation", "Assessor designation"),
+                              ("assessment_date", "Assessment date"))
+        ]
+        columns = [*assessment, *details]
+        order = [*BASE_COLUMNS[:5], *(col["column_name"] for col in fields[:5]),
+                 *(col["key"] for col in assessment), *(col["column_name"] for col in fields[5:]),
+                 *(col["key"] for col in details), "validation_notes", "decision"]
+        with patch.object(HouseholdValidationConfig, "individual_workbook_fields",
+                          {"UMEP": fields}), patch.object(
+            HouseholdValidationConfig, "program_specific_export_columns", {"UMEP": columns},
+        ), patch.object(HouseholdValidationConfig, "individual_workbook_column_order",
+                        {"UMEP": order}):
+            _, content = self.generate(target_count=1)
+        workbook = self.workbook(content)
+        sheet = workbook[INDIVIDUAL_SHEET]
+        self.assertEqual(sheet.max_column, 40)
+        expected = {"K1": "Turnover", "L1": "Owns business", "M1": "Business kind", "N1": "Description",
+                    "O1": "Assessment check 1", "AG1": "Assessment check 19",
+                    "AH1": "Business address", "AI1": "Business GPS location",
+                    "AJ1": "Assessor name", "AK1": "Assessor designation", "AL1": "Assessment date",
+                    "AM1": "validation_notes", "AN1": "decision"}
+        for coordinate, name in expected.items():
+            self.assertEqual(sheet[coordinate].value, name)
+        self.assertTrue(sheet["AH2"].protection.locked)
+        self.assertTrue(sheet["AI2"].protection.locked)
+        self.assertFalse(sheet["AJ2"].protection.locked)
+        self.assertEqual(sheet.freeze_panes, "C2")
+        self.assertTrue(any("AN2" in rule for rule in sheet.data_validations.dataValidation))
+        self.edit(workbook, decision="NOT_VERIFIED", validation_notes="Site visit incomplete")
+        parsed = self.service.parse(self.serialise(workbook))
+        self.assertFalse(parsed.errors)
+        self.assertFalse(parsed.rows[0].errors)
+        self.assertEqual(parsed.rows[0].notes, "Site visit incomplete")
+        self.edit(workbook, decision="VERIFIED", Turnover=25, **{
+            "Owns business": "No", "Assessor name": "Example assessor",
+            "Assessor designation": "Example designation", "Assessment date": "2026-12-09",
+            **{f"Assessment check {number}": "Yes" for number in range(1, 20)},
+        })
+        parsed = self.service.parse(self.serialise(workbook))
+        self.assertFalse(parsed.errors)
+        self.assertFalse(parsed.rows[0].errors)
+        self.assertEqual(parsed.rows[0].updates["turnover"], 25)
+        self.assertEqual(parsed.rows[0].updates["assessor_name"], "Example assessor")
+        self.assertEqual(parsed.rows[0].updates["assessment_check_19"], "Yes")
 
     def test_invalid_display_fields_fail_before_issuing_a_list(self):
         for fields in ({}, [{"column_name": "City"}], [{"column_name": "City", "location_type": "X"}],

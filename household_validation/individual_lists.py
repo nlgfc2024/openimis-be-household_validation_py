@@ -22,11 +22,11 @@ from household_validation.individual_snapshots import (
 )
 from household_validation.individual_workbook import (
     IndividualValidationListExporter, IndividualWorkbookParseResult, load_individual_workbook,
-    parse_individual_validation_workbook, validate_individual_columns, workbook_batch_id,
+    parse_individual_validation_workbook, validate_individual_columns, workbook_batch_id, workbook_columns,
 )
 from household_validation.models import HouseholdValidationBatch, HouseholdValidationBatchRow
 from household_validation.programmes import (
-    INDIVIDUAL, resolve_individual_workbook_fields, resolve_programme_columns,
+    INDIVIDUAL, resolve_individual_workbook_fields, resolve_individual_workbook_column_order, resolve_programme_columns,
     resolve_programme_rule, resolve_programme_subject, selection_service,
 )
 
@@ -53,6 +53,7 @@ class IndividualValidationListService:
         columns = resolve_programme_columns(benefit_plan_code)
         fields = resolve_individual_workbook_fields(benefit_plan_code)
         validate_individual_columns(columns, fields)
+        column_order = resolve_individual_workbook_column_order(benefit_plan_code, columns, fields)
         rule = resolve_programme_rule(benefit_plan_code)
         rule["data_source"] = rule.get("data_source", DEFAULT_DATA_SOURCE)
         with transaction.atomic():
@@ -66,6 +67,7 @@ class IndividualValidationListService:
                 "data_source": rule["data_source"],
                 "columns": columns,
                 "display_fields": fields,
+                **({"column_order": column_order} if column_order is not None else {}),
                 "filters": {**geography, "target_count": target_count, "exclude_validated": exclude_validated},
                 "eligible_individuals": selection.eligible_individuals,
                 "selected_individuals": selection.selected_individuals,
@@ -173,7 +175,7 @@ class IndividualValidationListService:
         return {
             "batch_id": batch.pk, "eligible_individuals": data["eligible_individuals"],
             "selected_individuals": data["selected_individuals"], "columns": data["columns"],
-            "display_fields": data["display_fields"], **counts,
+            "display_fields": data["display_fields"], "column_order": workbook_columns(batch), **counts,
             "items": [{"batch_id": str(batch.pk), **row} for row in page],
             "has_next_page": offset + first < counts["available_individuals"],
         }

@@ -129,6 +129,47 @@ def resolve_individual_workbook_fields(benefit_plan_code):
     return fields.get(benefit_plan_code.strip().upper(), [])
 
 
+def individual_workbook_column_orders(config):
+    """Validate the programme-keyed order setting without changing its keys."""
+    if not isinstance(config, dict):
+        raise ValidationError("individual_workbook_column_order must be a programme-keyed object.")
+    resolved = {}
+    for code, order in config.items():
+        if not isinstance(code, str) or not code.strip() or code.strip().upper() in resolved:
+            raise ValidationError("Individual workbook order programme codes must be non-empty and unique.")
+        if (not isinstance(order, list) or not order
+                or any(not isinstance(key, str) or not key.strip() for key in order)
+                or len(set(order)) != len(order)):
+            raise ValidationError("Individual workbook column order must be a non-empty list of unique strings.")
+        resolved[code.strip().upper()] = list(order)
+    return resolved
+
+
+def validate_workbook_column_orders(config):
+    from household_validation.individual_workbook import resolve_individual_column_order
+
+    orders = individual_workbook_column_orders(config["individual_workbook_column_order"])
+    if not orders:
+        return
+    fields = individual_workbook_fields(config["individual_workbook_fields"])
+    if not isinstance(config["program_specific_export_columns"], dict):
+        raise ValidationError("program_specific_export_columns must be a programme-keyed object.")
+    columns = {str(code).strip().upper(): value
+               for code, value in config["program_specific_export_columns"].items()}
+    for code, order in orders.items():
+        resolve_individual_column_order(order, columns.get(code, []), fields.get(code, []))
+
+
+def resolve_individual_workbook_column_order(benefit_plan_code, columns, fields):
+    from household_validation.individual_workbook import resolve_individual_column_order
+
+    orders = individual_workbook_column_orders(HouseholdValidationConfig.individual_workbook_column_order or {})
+    order = orders.get(benefit_plan_code.strip().upper())
+    if order is None:
+        return None
+    return resolve_individual_column_order(order, columns, fields)
+
+
 def configured_programmes(user=None):
     rules = programme_rules(HouseholdValidationConfig.program_eligibility_rules or {})
     programmes = [

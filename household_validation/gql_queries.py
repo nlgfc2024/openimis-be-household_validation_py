@@ -35,6 +35,7 @@ class IndividualValidationSavedListGQLType(graphene.ObjectType):
     missing_individuals = graphene.Int()
     inaccessible_individuals = graphene.Int()
     display_fields = GenericScalar()
+    column_order = graphene.List(graphene.String)
     columns = GenericScalar()
     items = graphene.List(GenericScalar)
     has_next_page = graphene.Boolean()

@@ -2321,9 +2321,9 @@ class ValidationUploadParserTest(LegacyBusinessColumnsTestMixin, TestCase):
     def test_parse_validation_workbook_resolves_project_name_to_hidden_project_id(self):
         workbook = self._upload_workbook()
         worksheet = workbook[VALIDATION_LIST_SHEET]
-        project_column = EXCEL_COLUMNS.index("project") + 1
-        primary_worker_column = EXCEL_COLUMNS.index("primary_worker") + 1
-        national_id_column = EXCEL_COLUMNS.index("national_id") + 1
+        project_column = _all_columns().index("project") + 1
+        primary_worker_column = _all_columns().index("primary_worker") + 1
+        national_id_column = _all_columns().index("national_id") + 1
         worksheet.cell(row=2, column=project_column, value="Road Works")
         worksheet.cell(row=2, column=primary_worker_column, value="YES")
         worksheet.cell(row=2, column=national_id_column, value="NAT-001")
@@ -2378,7 +2378,7 @@ class ValidationUploadParserTest(LegacyBusinessColumnsTestMixin, TestCase):
     def test_parse_validation_workbook_preserves_primary_worker_no_and_blank(self):
         workbook = self._upload_workbook()
         worksheet = workbook[VALIDATION_LIST_SHEET]
-        primary_worker_column = EXCEL_COLUMNS.index("primary_worker") + 1
+        primary_worker_column = _all_columns().index("primary_worker") + 1
         worksheet.cell(row=2, column=primary_worker_column, value="NO")
         worksheet.append(
             [
@@ -2399,7 +2399,7 @@ class ValidationUploadParserTest(LegacyBusinessColumnsTestMixin, TestCase):
     def test_parse_validation_workbook_rejects_invalid_editable_values(self):
         workbook = self._upload_workbook()
         worksheet = workbook[VALIDATION_LIST_SHEET]
-        primary_worker_column = EXCEL_COLUMNS.index("primary_worker") + 1
+        primary_worker_column = _all_columns().index("primary_worker") + 1
         worksheet.cell(row=2, column=primary_worker_column, value="LATER")
 
         parsed = parse_validation_workbook(self._workbook_bytes(workbook))
@@ -2426,7 +2426,7 @@ class ValidationUploadParserTest(LegacyBusinessColumnsTestMixin, TestCase):
     def test_parse_validation_workbook_rejects_unknown_project_names(self):
         workbook = self._upload_workbook()
         worksheet = workbook[VALIDATION_LIST_SHEET]
-        project_column = EXCEL_COLUMNS.index("project") + 1
+        project_column = _all_columns().index("project") + 1
         worksheet.cell(row=2, column=project_column, value="Unknown Project")
 
         parsed = parse_validation_workbook(self._workbook_bytes(workbook))
@@ -2437,7 +2437,7 @@ class ValidationUploadParserTest(LegacyBusinessColumnsTestMixin, TestCase):
     def test_parse_validation_workbook_rejects_hidden_project_id_without_project(self):
         workbook = self._upload_workbook()
         worksheet = workbook[VALIDATION_LIST_SHEET]
-        project_id_column = EXCEL_COLUMNS.index("project_id") + 1
+        project_id_column = _all_columns().index("project_id") + 1
         worksheet.cell(row=2, column=project_id_column, value="project-1")
 
         parsed = parse_validation_workbook(self._workbook_bytes(workbook))
@@ -2448,8 +2448,8 @@ class ValidationUploadParserTest(LegacyBusinessColumnsTestMixin, TestCase):
     def test_parse_validation_workbook_rejects_hidden_project_id_mismatch(self):
         workbook = self._upload_workbook()
         worksheet = workbook[VALIDATION_LIST_SHEET]
-        project_column = EXCEL_COLUMNS.index("project") + 1
-        project_id_column = EXCEL_COLUMNS.index("project_id") + 1
+        project_column = _all_columns().index("project") + 1
+        project_id_column = _all_columns().index("project_id") + 1
         worksheet.cell(row=2, column=project_column, value="Road Works")
         worksheet.cell(row=2, column=project_id_column, value="different-project")
 
@@ -2465,8 +2465,8 @@ class ValidationUploadParserTest(LegacyBusinessColumnsTestMixin, TestCase):
         project_options.cell(row=1, column=3, value="project_label")
         project_options.cell(row=2, column=3, value="Road Works (project-1)")
         project_options.append(["project-2", "Road Works", "Road Works (project-2)"])
-        project_column = EXCEL_COLUMNS.index("project") + 1
-        primary_worker_column = EXCEL_COLUMNS.index("primary_worker") + 1
+        project_column = _all_columns().index("project") + 1
+        primary_worker_column = _all_columns().index("primary_worker") + 1
         worksheet.cell(row=2, column=project_column, value="Road Works (project-2)")
         worksheet.cell(row=2, column=primary_worker_column, value="YES")
 
@@ -2483,12 +2483,12 @@ class ValidationUploadParserTest(LegacyBusinessColumnsTestMixin, TestCase):
                 worksheet = workbook[VALIDATION_LIST_SHEET]
                 worksheet.cell(
                     row=2,
-                    column=EXCEL_COLUMNS.index("project") + 1,
+                    column=_all_columns().index("project") + 1,
                     value="Road Works",
                 )
                 worksheet.cell(
                     row=2,
-                    column=EXCEL_COLUMNS.index("primary_worker") + 1,
+                    column=_all_columns().index("primary_worker") + 1,
                     value=primary_worker,
                 )
 

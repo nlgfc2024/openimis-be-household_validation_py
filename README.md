@@ -273,12 +273,13 @@ The first `targetCount` eligible households are selected.
 
 ## Configuration
 
-The module exposes five primary configuration sections:
+The module exposes six primary configuration sections:
 
 ```text
 program_eligibility_rules
 program_specific_export_columns
 individual_workbook_fields
+individual_workbook_column_order
 export_column_options_overrides
 kyc_workbook_programmes
 ```
@@ -489,6 +490,7 @@ the same programme code as the selected Phase:
 | `program_eligibility_rules["UMEP"]` | Set `subject` to `INDIVIDUAL` and optionally set `data_source` to the Phase's source and `requires_json_ext` to the required individual values. Omitted subjects retain the household workflow. |
 | `program_specific_export_columns["UMEP"]` | Define editable answers with the [supported column properties](#supported-properties). Match JSON field names, types and option strings to the enrolment profile's score inputs. |
 | `individual_workbook_fields["UMEP"]` | Define protected descriptive columns with `column_name` and exactly one `json_ext_key` or `location_type`; see the [workbook example](#saved-individual-lists-and-workbooks). |
+| `individual_workbook_column_order["UMEP"]` | Set the complete Excel column order, including identity, display fields, answers, notes and Decision; see below. |
 | `export_column_options_overrides` | Override dropdowns by editable column `key` across programmes. Use distinct keys when programmes need different options. |
 
 Build complete blocks before saving: top-level dictionaries replace defaults and
@@ -683,6 +685,43 @@ read-only fields are saved with the issued list and checked during parsing;
 editable business fields continue to use `program_specific_export_columns` and
 `export_column_options_overrides`. Duplicate or reserved display names, invalid
 sources and collisions with editable columns prevent list generation.
+
+`individual_workbook_column_order` optionally sets the **entire** Excel order per
+programme. Each list must contain every column exactly once, using:
+
+- Core field names: `batch_id`, `individual_uuid`, `first_name`, `last_name`,
+  `dob`, `decision`, `validation_notes`.
+- Protected display fields: their exact `column_name` in `individual_workbook_fields`.
+- Editable assessment fields: their stable `key` in `program_specific_export_columns`,
+  rather than their label or `target_individual_json_ext_key`.
+
+The two identity columns count towards Excel letters even when hidden. Identifiers
+are exact and case-sensitive; programme codes are trimmed and case-insensitive.
+There are no implicit appended columns or wildcard entries. Missing, duplicate,
+unknown or ambiguous identifiers fail at configuration load/save and generation.
+When changing the configured field set, update its complete order in the same save.
+An absent programme entry retains the existing order: identity, display fields,
+Decision, notes, then assessment fields. An empty list is an error.
+
+The deployment-specific [UMEP UAT-049 configuration](https://github.com/nlgfc2024/coremis-configs/blob/mw/develop/household_validation/umep.household_validation.config.json)
+is maintained separately in `coremis-configs`. Its 40-column order places identity/residence in A–J, assessment answers
+in K–AG, Business address in AH, Business GPS location in AI, the existing name,
+designation and date fields in AJ–AL, notes in AM and Decision in AN. The existing
+`dd_approver_*` labels/targets are preserved; UAT's assessor terminology does not
+silently rename approval data. Header labels can be changed through `column_name`
+if the programme confirms that terminology.
+
+The resolved header order is saved as `batch.json_ext.column_order`. Re-export
+uses that snapshot, and historical batches without it keep their original layout
+even after live configuration changes. Generate a new batch to issue the new
+layout. Saved-list preview responses expose the resolved headers as `columnOrder`
+for clients that need to match Excel; existing frontend clients may continue using
+their own preview layout. Upload still maps cells by header, so a valid workbook's
+columns may be rearranged without changing the selected identities, permissions,
+protected values, decision meaning or required-answer checks. Dropdowns, numeric
+rules, dependencies, protection and hidden identities follow the actual positions.
+Frozen panes follow any leading hidden identity columns and always freeze row 1.
+This setting applies only to individual workbooks and requires no schema migration.
 
 The individual workbook contains protected batch/individual identity and
 descriptive fields, plus editable decisions, notes and configured programme
