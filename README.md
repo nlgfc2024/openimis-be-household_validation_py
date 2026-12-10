@@ -515,8 +515,8 @@ pool while being excluded from ranked selection. Phase capacity does not limit
 validation-list size.
 
 On the frontend, retain the R/D/W/V picker chain in `validationListFilters`.
-Individual defaults are `district`, `ta`, `gvh`, `village` and `targetCount`, with
-`excludeValidated` as an opt-in filter. Picker labels come from the instance
+Individual defaults are `district`, `ta`, `gvh`, `village`, `lastVerifiedDate` and
+`targetCount`. Picker labels come from the instance
 language pack (`location.Location0Picker.label` through
 `location.Location3Picker.label`); omitting a workbook display column does not
 remove that geographic filter level. The contributed **Validate** action requires
@@ -558,7 +558,7 @@ query {
   }
   individualValidationCandidates(
     benefitPlanCode: "UMEP", districtCode: "CITY_CODE",
-    excludeValidated: true, targetCount: 100, first: 20, offset: 0
+    excludeVerifiedAfter: "2026-06-30", targetCount: 100, first: 20, offset: 0
   ) {
     eligibleIndividuals selectedIndividuals hasNextPage
     items { id firstName lastName dob locationId }
@@ -573,12 +573,14 @@ the target selects all eligible candidates before pagination. Programme discover
 exposes configured entries only. Existing household queries and mutations retain
 their household behavior.
 
-`excludeValidated: true` excludes people whose individual `validation_status` is
-`VERIFIED` or `NOT_VERIFIED`, before counting, targeting and pagination. Missing,
-null, blank and unsupported statuses remain candidates. The default is `false`
-so existing calls can still select people for revalidation. This is an explicit
-status filter, not a date cutoff. Live candidate counts are computed per request;
-the query is not a persisted list or cached snapshot.
+`excludeVerifiedAfter` works as it does for households: people whose
+`json_ext.last_verified_date` is after the date are left out before counting,
+targeting and pagination, whichever decision they received. People checked on or
+before the date, or never (no, null or blank date), remain candidates, so omitting
+it selects everyone for revalidation. People decided before uploads recorded the
+date count as never checked. Live candidate counts are computed per request; the
+query is not a persisted list or cached snapshot. `excludeVerifiedAfter` replaced
+the `excludeValidated` flag.
 
 ### Saved individual lists and workbooks
 
@@ -612,7 +614,7 @@ or silently shortening the issued list.
 mutation {
   generateIndividualValidationList(
     benefitPlanCode: "UMEP", districtCode: "CITY_CODE",
-    excludeValidated: true, targetCount: 100
+    excludeVerifiedAfter: "2026-06-30", targetCount: 100
   ) { batchId fileName fileBase64 eligibleIndividuals selectedIndividuals generatedAt }
 }
 ```
@@ -758,8 +760,9 @@ batches retain their existing upload behaviour.
 `uploadIndividualValidationList` requires `958002` and a known generated individual
 batch. It uses the saved rule, columns and selected identities, then rechecks each
 person's current access, deletion state, source, active-household membership and
-saved geography. It does not reapply `excludeValidated` during upload, so retries
-and corrections remain possible after an accepted decision.
+saved geography. It does not reapply `excludeVerifiedAfter` during upload, so retries
+and corrections remain possible after an accepted decision. Lists saved with the
+former `excludeValidated` flag upload the same way.
 
 Upload intersects every saved geographic scope. A matching neighbourhood does
 not bypass the saved Ward, Constituency or City scope if a location or its

@@ -150,7 +150,8 @@ class IndividualValidationUploadService:
                 ):
                     raise ValidationError("Workbook does not match the issued individual validation list.")
                 geography = {key: value for key, value in batch.json_ext["filters"].items()
-                             if key not in ("exclude_validated", "target_count")}
+                             # exclude_validated: batches saved before the date filter replaced it.
+                             if key not in ("exclude_verified_after", "exclude_validated", "target_count")}
                 source = batch.json_ext["rule"].get("data_source", DEFAULT_DATA_SOURCE)
                 active = GroupIndividual.objects.filter(
                     individual_id__in=selected, is_deleted=False, group__is_deleted=False,

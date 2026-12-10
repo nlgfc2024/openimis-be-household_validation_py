@@ -108,7 +108,7 @@ class GenerateIndividualValidationListMutation(graphene.Mutation):
     class Arguments:
         benefit_plan_code = graphene.String(required=True)
         target_count = graphene.Int()
-        exclude_validated = graphene.Boolean(default_value=False)
+        exclude_verified_after = graphene.Date()
         region_id = graphene.Int()
         region_code = graphene.String()
         district_id = graphene.Int()

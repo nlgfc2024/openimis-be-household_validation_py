@@ -1,6 +1,6 @@
 """Configuration and database-backed UMEP candidate contract tests."""
 from copy import deepcopy
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -229,26 +229,33 @@ class IndividualSelectionDatabaseTests(DjangoTestCase):
                 Individual.objects.filter(pk=self.standalone.pk).update(json_ext={"validation_status": status})
                 self.assertIn(self.standalone.pk, self.ids())
 
-    def test_opt_in_exclusion_removes_both_decisions_before_counts_and_target(self):
-        Individual.objects.filter(pk=self.standalone.pk).update(json_ext={"validation_status": "VERIFIED"})
-        Individual.objects.filter(pk=self.second.pk).update(json_ext={"validation_status": "NOT_VERIFIED"})
-        result = self.service.select("UMEP", exclude_validated=True, target_count=1, village_code=self.village.code)
+    def test_verified_after_the_date_is_excluded_before_counts_and_target(self):
+        Individual.objects.filter(pk=self.standalone.pk).update(
+            json_ext={"validation_status": "VERIFIED", "last_verified_date": "2026-12-02"})
+        Individual.objects.filter(pk=self.second.pk).update(
+            json_ext={"validation_status": "NOT_VERIFIED", "last_verified_date": "2026-12-01"})
+        result = self.service.select("UMEP", exclude_verified_after=date(2026, 11, 30), target_count=1,
+                                     village_code=self.village.code)
         self.assertEqual(result.eligible_individuals, 2)
         self.assertEqual(result.selected_individuals, 1)
         self.assertEqual([item.pk for item in result.individuals],
                          sorted([self.former_member.pk, self.deleted_group_member.pk])[:1])
 
-    def test_opt_in_exclusion_keeps_unassessed_or_unsupported_statuses(self):
-        for value in ({}, {"validation_status": None}, {"validation_status": ""},
-                      {"validation_status": "REJECTED"}):
+    def test_verified_on_or_before_the_date_or_never_remain_candidates(self):
+        for value in ({}, {"last_verified_date": None}, {"last_verified_date": ""},
+                      {"validation_status": "VERIFIED"}, {"last_verified_date": "2026-11-29"},
+                      {"last_verified_date": "2026-11-30"}):
             with self.subTest(value=value):
                 Individual.objects.filter(pk=self.standalone.pk).update(json_ext=value)
-                self.assertIn(self.standalone.pk, self.ids(exclude_validated=True))
+                self.assertIn(self.standalone.pk, self.ids(exclude_verified_after=date(2026, 11, 30)))
+        Individual.objects.filter(pk=self.standalone.pk).update(json_ext={"last_verified_date": "2026-12-01"})
+        self.assertNotIn(self.standalone.pk, self.ids(exclude_verified_after=date(2026, 11, 30)))
+        self.assertIn(self.standalone.pk, self.ids())
 
-    def test_opt_in_exclusion_rejects_nonboolean_values(self):
-        for value in (None, "true", 1):
+    def test_exclude_verified_after_must_be_a_date(self):
+        for value in ("2026-11-30", 1, datetime(2026, 11, 30)):
             with self.subTest(value=value), self.assertRaises(ValidationError):
-                self.service.select("UMEP", exclude_validated=value)
+                self.service.select("UMEP", exclude_verified_after=value)
 
     def test_active_household_exclusion_matches_enrolment(self):
         from django.apps import apps
@@ -263,11 +270,11 @@ class IndividualSelectionDatabaseTests(DjangoTestCase):
         self.assertEqual(self.ids(), set(expected.values_list("pk", flat=True)))
 
     def test_graphql_exclusion_and_pagination_use_filtered_counts(self):
-        Individual.objects.filter(pk=self.standalone.pk).update(json_ext={"validation_status": "VERIFIED"})
-        Individual.objects.filter(pk=self.second.pk).update(json_ext={"validation_status": "NOT_VERIFIED"})
+        Individual.objects.filter(pk=self.standalone.pk).update(json_ext={"last_verified_date": "2026-12-02"})
+        Individual.objects.filter(pk=self.second.pk).update(json_ext={"last_verified_date": "2026-12-01"})
         schema = graphene.Schema(query=Query)
         result = schema.execute('''{ individualValidationCandidates(
-          benefitPlanCode: "UMEP", villageCode: "UV-V", excludeValidated: true, first: 1, offset: 1
+          benefitPlanCode: "UMEP", villageCode: "UV-V", excludeVerifiedAfter: "2026-11-30", first: 1, offset: 1
         ) { eligibleIndividuals selectedIndividuals hasNextPage items { id } } }''',
                                 context_value=SimpleNamespace(user=self.user))
         self.assertIsNone(result.errors)

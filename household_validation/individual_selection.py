@@ -1,8 +1,10 @@
 """UMEP candidate selection; independent of household validation decisions."""
 from dataclasses import dataclass
+from datetime import date, datetime
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import Exists, OuterRef, Q, QuerySet
+from django.db.models.fields.json import KeyTextTransform
 
 from individual.data_source import DEFAULT_DATA_SOURCE, data_source_q
 from individual.models import GroupIndividual, Individual
@@ -10,7 +12,6 @@ from individual.models import GroupIndividual, Individual
 from household_validation.geography import ValidationGeographyMixin
 from household_validation.benefit_plan_access import resolve_benefit_plan
 from household_validation.programmes import INDIVIDUAL, json_ext_requirement_q, resolve_programme_rule
-from household_validation.verification import INDIVIDUAL_DECISIONS
 
 
 @dataclass(frozen=True)
@@ -24,11 +25,13 @@ class EligibleIndividualSelectionService(ValidationGeographyMixin):
     def __init__(self, user):
         self.user = user
 
-    def candidates(self, benefit_plan_code, exclude_validated=False, **geography):
+    def candidates(self, benefit_plan_code, exclude_verified_after=None, **geography):
         if not self.user or getattr(self.user, "is_anonymous", False) or not getattr(self.user, "id", None):
             raise PermissionDenied("An authenticated user is required for individual validation.")
-        if type(exclude_validated) is not bool:
-            raise ValidationError("exclude_validated must be a boolean.")
+        if exclude_verified_after is not None and (
+            not isinstance(exclude_verified_after, date) or isinstance(exclude_verified_after, datetime)
+        ):
+            raise ValidationError("exclude_verified_after must be a date.")
         rule = resolve_programme_rule(benefit_plan_code)
         if rule.get("subject") != INDIVIDUAL:
             raise ValidationError("Individual selection requires an INDIVIDUAL programme.")
@@ -38,12 +41,16 @@ class EligibleIndividualSelectionService(ValidationGeographyMixin):
         queryset = queryset.filter(data_source_q(rule.get("data_source", DEFAULT_DATA_SOURCE)))
         # e.g. only applicants the UMEP desk appraisal shortlisted
         queryset = queryset.filter(json_ext_requirement_q(rule))
-        if exclude_validated:
-            # JSON key exclusion alone drops missing keys through SQL NULL;
-            # unassessed people must remain candidates.
-            queryset = queryset.filter(
-                Q(json_ext__validation_status__isnull=True)
-                | ~Q(json_ext__validation_status__in=INDIVIDUAL_DECISIONS)
+        if exclude_verified_after is not None:
+            # As for households: leave out people verified after the date and keep
+            # everyone verified on or before it or never verified. Uploads store ISO
+            # dates, so text order is date order; a SQL NULL comparison alone would
+            # drop people with no date.
+            queryset = queryset.annotate(
+                _last_verified_date=KeyTextTransform("last_verified_date", "json_ext"),
+            ).filter(
+                Q(_last_verified_date__isnull=True) | Q(_last_verified_date="")
+                | Q(_last_verified_date__lte=exclude_verified_after.isoformat())
             )
         # Matches enrolment.membership.active_household_memberships without
         # adding an enrolment-module dependency to registry validation.

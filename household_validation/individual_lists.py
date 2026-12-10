@@ -45,7 +45,7 @@ class IndividualValidationListService:
     def _require(self, permissions):
         require_permissions(self.user, permissions, error_class=PermissionDenied)
 
-    def generate(self, benefit_plan_code, target_count=None, exclude_validated=False, **geography):
+    def generate(self, benefit_plan_code, target_count=None, exclude_verified_after=None, **geography):
         self._require(HouseholdValidationConfig.gql_mutation_generate_household_validation_list_perms)
         if resolve_programme_subject(benefit_plan_code) != INDIVIDUAL:
             raise ValidationError("Individual generation requires an INDIVIDUAL programme.")
@@ -58,7 +58,8 @@ class IndividualValidationListService:
         rule["data_source"] = rule.get("data_source", DEFAULT_DATA_SOURCE)
         with transaction.atomic():
             selection = selection_service(benefit_plan_code, self.user).select(
-                benefit_plan_code, target_count=target_count, exclude_validated=exclude_validated, **geography,
+                benefit_plan_code, target_count=target_count, exclude_verified_after=exclude_verified_after,
+                **geography,
             )
             payload = _json_snapshot({
                 "subject": INDIVIDUAL,
@@ -68,7 +69,8 @@ class IndividualValidationListService:
                 "columns": columns,
                 "display_fields": fields,
                 **({"column_order": column_order} if column_order is not None else {}),
-                "filters": {**geography, "target_count": target_count, "exclude_validated": exclude_validated},
+                "filters": {**geography, "target_count": target_count, "exclude_verified_after": (
+                    exclude_verified_after.isoformat() if exclude_verified_after else None)},
                 "eligible_individuals": selection.eligible_individuals,
                 "selected_individuals": selection.selected_individuals,
                 "selection_storage": SELECTION_STORAGE,

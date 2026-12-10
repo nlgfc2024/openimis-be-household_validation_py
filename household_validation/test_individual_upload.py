@@ -82,6 +82,16 @@ class IndividualValidationUploadTests(TestCase):
         self.assertEqual(batch.rows.filter(upload_attempt_id__isnull=False).count(), 3)
         self.assertEqual(len(self.uploader.history(batch.pk)), 1)
 
+    def test_lists_saved_with_the_old_exclude_validated_filter_still_upload(self):
+        batch, workbook, _ = self.make_upload(decisions=("VERIFIED",))
+        filters = dict(batch.json_ext["filters"])
+        filters.pop("exclude_verified_after")
+        batch.json_ext = {**batch.json_ext, "filters": {**filters, "exclude_validated": True}}
+        batch.save(update_fields=["json_ext"])
+        result = self.uploader.upload(self.serialise(workbook))
+        self.assertEqual(result["errors"], 0)
+        self.assertEqual(result["rows_applied"], 1)
+
     def test_json_ext_requirement_is_rechecked_on_upload(self):
         for person in Individual.objects.all():
             person.json_ext = {**(person.json_ext or {}), "desk_appraisal_status": "SHORTLISTED"}

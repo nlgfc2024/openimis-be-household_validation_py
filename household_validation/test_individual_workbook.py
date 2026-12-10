@@ -1,6 +1,7 @@
 """Saved-list and workbook contracts, including snapshot drift and tampering."""
 import base64
 from copy import deepcopy
+from datetime import date
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
@@ -102,13 +103,13 @@ class IndividualWorkbookTests(TestCase):
 
     def test_generation_persists_exact_selection_rule_columns_and_filters(self):
         with patch.object(HouseholdValidationConfig, "export_column_options_overrides", {"kind": ["Approved"]}):
-            batch, content = self.generate(target_count=2, exclude_validated=True)
+            batch, content = self.generate(target_count=2, exclude_verified_after=date(2026, 11, 30))
         batch.refresh_from_db()
         data = batch.json_ext
         self.assertEqual(data["subject"], "INDIVIDUAL")
         self.assertEqual(data["benefit_plan_code"], "UMEP")
         self.assertEqual(data["rule"], {"subject": "INDIVIDUAL", "data_source": "ubr"})
-        self.assertTrue(data["filters"]["exclude_validated"])
+        self.assertEqual(data["filters"]["exclude_verified_after"], "2026-11-30")
         self.assertEqual(data["filters"]["village_code"], self.village.code)
         self.assertEqual(data["eligible_individuals"], 4)
         self.assertEqual(data["selected_individuals"], 2)
@@ -430,7 +431,7 @@ class IndividualWorkbookTests(TestCase):
     def test_graphql_generation_saved_preview_and_export_share_the_same_batch(self):
         schema = graphene.Schema(query=Query, mutation=Mutation)
         result = schema.execute('''mutation { generateIndividualValidationList(
-          benefitPlanCode: "UMEP", villageCode: "UV-V", targetCount: 2, excludeValidated: true
+          benefitPlanCode: "UMEP", villageCode: "UV-V", targetCount: 2, excludeVerifiedAfter: "2026-11-30"
         ) { batchId fileBase64 selectedIndividuals eligibleIndividuals } }''',
                                 context_value=SimpleNamespace(user=self.actor))
         self.assertIsNone(result.errors)
