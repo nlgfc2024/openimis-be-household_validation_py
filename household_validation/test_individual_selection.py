@@ -71,6 +71,13 @@ class ProgrammeSubjectTests(TestCase):
             with self.subTest(required=required), self.assertRaises(ValidationError):
                 programme_rules({"UMEP": {"subject": "INDIVIDUAL", "requires_json_ext": required}})
 
+    def test_priority_flag_is_optional_and_validated(self):
+        valid = {"RMEP": {"subject": "INDIVIDUAL", "priority_flag": "business_experience"}}
+        self.assertEqual(programme_rules(valid)["RMEP"]["priority_flag"], "business_experience")
+        for flag in (None, "", "  ", True, 1, [], {}):
+            with self.subTest(flag=flag), self.assertRaises(ValidationError):
+                programme_rules({"RMEP": {"subject": "INDIVIDUAL", "priority_flag": flag}})
+
     def test_individual_source_must_be_a_nonempty_string(self):
         for source in (None, "", "  ", True, 1, [], {}):
             with self.subTest(source=source), self.assertRaises(ValidationError):
@@ -361,6 +368,19 @@ class IndividualSelectionDatabaseTests(DjangoTestCase):
         self.assertEqual(list(result.individuals), list(self.service.select(
             "UMEP", target_count=2, village_code=self.village.code,
         ).individuals))
+
+    def test_priority_flag_fills_the_target_first(self):
+        Individual.objects.filter(pk=self.second.pk).update(json_ext={"business_experience": "Yes"})
+        Individual.objects.filter(pk=self.deleted_group_member.pk).update(json_ext={"business_experience": True})
+        Individual.objects.filter(pk=self.standalone.pk).update(json_ext={"business_experience": "No"})
+        rules = {"UMEP": {"subject": "INDIVIDUAL", "priority_flag": "business_experience"}}
+        with patch.object(HouseholdValidationConfig, "program_eligibility_rules", rules):
+            result = self.service.select("UMEP", target_count=2, village_code=self.village.code)
+            everyone = self.service.select("UMEP", village_code=self.village.code)
+        self.assertEqual(result.eligible_individuals, 4)
+        self.assertEqual([item.pk for item in result.individuals],
+                         sorted([self.second.pk, self.deleted_group_member.pk]))
+        self.assertEqual(everyone.selected_individuals, 4)
 
     def test_zero_and_invalid_targets(self):
         self.assertEqual(self.service.select("UMEP", target_count=0).selected_individuals, 0)

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import Exists, OuterRef, Q, QuerySet
+from django.db.models.fields.json import KeyTextTransform
 
 from individual.data_source import DEFAULT_DATA_SOURCE, data_source_q
 from individual.models import GroupIndividual, Individual
@@ -10,6 +11,7 @@ from individual.models import GroupIndividual, Individual
 from household_validation.geography import ValidationGeographyMixin
 from household_validation.benefit_plan_access import resolve_benefit_plan
 from household_validation.programmes import INDIVIDUAL, json_ext_requirement_q, resolve_programme_rule
+from household_validation.selection import is_truthy
 from household_validation.verification import INDIVIDUAL_DECISIONS
 
 
@@ -61,7 +63,17 @@ class EligibleIndividualSelectionService(ValidationGeographyMixin):
     def select(self, benefit_plan_code, target_count=None, **geography):
         if target_count is not None and (type(target_count) is not int or target_count < 0):
             raise ValidationError("target_count must be a non-negative integer.")
-        eligible_ids = list(self.candidates(benefit_plan_code, **geography).values_list("pk", flat=True))
+        candidates = self.candidates(benefit_plan_code, **geography)
+        priority_flag = resolve_programme_rule(benefit_plan_code).get("priority_flag")
+        if priority_flag:
+            # People carrying the flag come first, so a target keeps them; each part stays in pk order.
+            rows = list(candidates.annotate(
+                _priority_value=KeyTextTransform(priority_flag, "json_ext"),
+            ).values_list("pk", "_priority_value"))
+            eligible_ids = ([pk for pk, value in rows if is_truthy(value)]
+                            + [pk for pk, value in rows if not is_truthy(value)])
+        else:
+            eligible_ids = list(candidates.values_list("pk", flat=True))
         selected_ids = eligible_ids if target_count is None else eligible_ids[:target_count]
         # Counts and identity choice come from one evaluation. Later registry
         # edits cannot replace selected people by re-evaluating eligibility.
