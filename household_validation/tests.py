@@ -50,6 +50,7 @@ from household_validation.excel import (
     MICRO_CATCHMENT_COLUMN,
     PROJECT_OPTIONS_SHEET,
     ExcelValidationListExporter,
+    get_workbook_column_labels,
     build_rejected_households_workbook_bytes,
     build_upload_error_workbook_bytes,
 )
@@ -97,6 +98,7 @@ from household_validation.upload import (
     VALIDATION_LIST_SHEET,
     UploadedValidationRow,
     WorkbookParseResult,
+    _read_headers,
     build_validation_error_report_csv,
     build_validation_json_ext,
     member_structural_errors,
@@ -183,6 +185,63 @@ class HouseholdValidationConfigTest(TestCase):
             kyc_workbook_programmes(["PWP", "pwp"])
         with self.assertRaises(ValidationError):
             kyc_workbook_programmes("PWP")
+
+    def test_workbook_column_label_override_is_loaded_and_used_for_upload_headers(self):
+        previous = HouseholdValidationConfig.workbook_column_labels
+        self.addCleanup(
+            setattr, HouseholdValidationConfig, "workbook_column_labels", previous
+        )
+
+        HouseholdValidationConfig._load_config({
+            "workbook_column_labels": {"member_name": "Participant full name"},
+        })
+
+        self.assertEqual(
+            get_workbook_column_labels()["member_name"],
+            "Participant full name",
+        )
+        workbook = Workbook()
+        worksheet = workbook.active
+        exporter = ExcelValidationListExporter.__new__(ExcelValidationListExporter)
+        exporter.columns = ["member_name"]
+        exporter._write_header(worksheet)
+        self.assertEqual(worksheet.cell(row=1, column=1).value, "Participant full name")
+        self.assertEqual(_read_headers(worksheet, {}), {"member_name": 1})
+
+        legacy_worksheet = Workbook().active
+        legacy_worksheet.cell(row=1, column=1, value=EXCEL_COLUMN_LABELS["member_name"])
+        self.assertEqual(_read_headers(legacy_worksheet, {}), {"member_name": 1})
+
+    def test_extra_column_cannot_collide_with_standard_workbook_label(self):
+        for column_name in ("Name", "Participant full name"):
+            with self.subTest(column_name=column_name), self.assertRaisesRegex(
+                ValidationError, "collides with the standard"
+            ):
+                HouseholdValidationConfig._load_config({
+                    "workbook_column_labels": {
+                        "member_name": "Participant full name",
+                    },
+                    "program_specific_export_columns": {
+                        "PWP": [{
+                            "key": "alternate_name",
+                            "column_name": column_name,
+                        }],
+                    },
+                })
+
+    def test_workbook_column_labels_must_be_known_and_non_empty(self):
+        invalid_labels = (
+            {"unknown_column": "Label"},
+            {1: "Label"},
+            {"member_name": ""},
+            {"member_name": "Age"},
+            {"member_name": 5},
+        )
+        for labels in invalid_labels:
+            with self.subTest(labels=labels), self.assertRaises(ValidationError):
+                HouseholdValidationConfig._load_config({
+                    "workbook_column_labels": labels,
+                })
 
     def test_kyc_enablement_matches_programmes_case_insensitively(self):
         previous = HouseholdValidationConfig.kyc_workbook_programmes
