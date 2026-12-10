@@ -413,6 +413,7 @@ class IndividualWorkbookTests(TestCase):
     def test_invalid_configured_columns_fail_before_saving_batch(self):
         for change in ({"column_name": "decision"}, {"type": "unsupported"},
                        {"target_individual_json_ext_key": "validation_status"},
+                       {"target_individual_json_ext_key": "last_verified_date"},
                        {"depends_on": {"key": "missing", "equals": "Yes"}}):
             columns = deepcopy(COLUMNS)
             columns[0].update(change)

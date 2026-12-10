@@ -817,7 +817,10 @@ batch status; immediate results and attempt history show the retry's actual outc
 Batch upload time, filename and compact error summary describe the latest attempt.
 
 Decisions update `Individual.json_ext.validation_status` directly, together with
-valid configured fields and notes. On a decided row, blank or whitespace-only notes
+valid configured fields and notes. Both decisions also set
+`Individual.json_ext.last_verified_date` to the upload date (ISO `YYYY-MM-DD`), as
+household uploads do for groups, so a configured column may not target
+`validation_status` or `last_verified_date`. On a decided row, blank or whitespace-only notes
 clear an existing `validation_notes` value to JSON null; supplied notes replace it.
 Blank-decision rows leave notes and all other values unchanged. Unrelated JSON, household status,
 membership and primary workers are preserved. An identical retry creates an audit

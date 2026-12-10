@@ -2,6 +2,7 @@ import base64
 import csv
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from io import StringIO
 from threading import Event, local
 from types import SimpleNamespace
@@ -73,6 +74,8 @@ class IndividualValidationUploadTests(TestCase):
         for pk, expected in zip(selected, ("VERIFIED", "NOT_VERIFIED", None)):
             person = Individual.objects.get(pk=pk)
             self.assertEqual(person.json_ext.get("validation_status"), expected)
+            # Both decisions date the check; a blank row leaves the person undated.
+            self.assertEqual(person.json_ext.get("last_verified_date"), expected and date.today().isoformat())
             self.assertEqual(person.json_ext["untouched"], {"value": "keep"})
         self.assertEqual(groups, list(Group.objects.values_list("pk", "json_ext")))
         self.assertEqual(memberships, list(GroupIndividual.objects.values_list("pk", "json_ext", "recipient_type")))
@@ -135,6 +138,7 @@ class IndividualValidationUploadTests(TestCase):
         self.assertEqual(result["rows_applied"], 1)
         self.assertEqual(Individual.objects.get(pk=selected).json_ext, {
             **original, "validation_status": "NOT_VERIFIED", "validation_notes": "Business could not be reached",
+            "last_verified_date": date.today().isoformat(),
         })
         sheet.cell(2, headers["decision"], "VERIFIED")
         rejected = self.uploader.upload(self.serialise(workbook))
@@ -161,6 +165,7 @@ class IndividualValidationUploadTests(TestCase):
         self.assertEqual(result["rows_applied"], 1)
         self.assertEqual(Individual.objects.get(pk=selected).json_ext, {
             **current, "validation_status": "NOT_VERIFIED", "validation_notes": None,
+            "last_verified_date": date.today().isoformat(),
         })
 
     def test_verified_requires_new_answers_and_preserves_unanswered_optional_live_fields(self):
@@ -182,6 +187,7 @@ class IndividualValidationUploadTests(TestCase):
         self.assertEqual(accepted["errors"], 0)
         self.assertEqual(Individual.objects.get(pk=selected).json_ext, {
             **current, "turnover": 25.0, "owns": "Yes", "kind": "Retail", "validation_status": "VERIFIED",
+            "last_verified_date": date.today().isoformat(),
         })
 
     def test_verified_with_optional_business_fields_does_not_echo_any_old_values(self):
@@ -198,7 +204,9 @@ class IndividualValidationUploadTests(TestCase):
         fixtures.IndividualWorkbookTests.edit(workbook, decision="VERIFIED")
         result = self.uploader.upload(self.serialise(workbook))
         self.assertEqual(result["errors"], 0)
-        self.assertEqual(Individual.objects.get(pk=selected).json_ext, {**current, "validation_status": "VERIFIED"})
+        self.assertEqual(Individual.objects.get(pk=selected).json_ext, {
+            **current, "validation_status": "VERIFIED", "last_verified_date": date.today().isoformat(),
+        })
 
     def test_partial_success_logs_invalid_row_and_applies_the_rest(self):
         batch, workbook, headers = self.make_upload()

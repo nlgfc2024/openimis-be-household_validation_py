@@ -27,6 +27,7 @@ from household_validation.individual_workbook import (
 )
 from household_validation.models import HouseholdValidationBatch, HouseholdValidationBatchRow
 from household_validation.programmes import json_ext_requirement_q
+from household_validation.services import _local_date
 from household_validation.verification import VERIFIED, NOT_VERIFIED
 
 
@@ -166,6 +167,8 @@ class IndividualValidationUploadService:
                 if parsed.errors and not rows:
                     rows = [ParsedIndividualValidationRow(1, None, {}, errors=list(parsed.errors))]
                 prepared = []
+                # The decision date, as households record it; date filters exclude people verified after a date.
+                verified_on = _local_date(timezone.now()).isoformat()
                 totals = dict(batch_id=batch.pk, upload_attempt_id=None, dry_run=dry_run, rows_read=parsed.rows_read,
                               rows_applied=0, rows_skipped=0, errors=0, error_messages=[], individuals_verified=0,
                               individuals_not_verified=0, individuals_updated=0, would_update=0)
@@ -187,7 +190,8 @@ class IndividualValidationUploadService:
                     current = person.json_ext if person is not None and isinstance(person.json_ext, dict) else {}
                     updates = {}
                     if not errors and row.decision is not None:
-                        updates = {**row.updates, "validation_status": row.decision}
+                        updates = {**row.updates, "validation_status": row.decision,
+                                   "last_verified_date": verified_on}
                         notes = row.notes if row.notes and row.notes.strip() else None
                         if notes is not None or "validation_notes" in current:
                             updates["validation_notes"] = notes

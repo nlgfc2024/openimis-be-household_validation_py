@@ -24,6 +24,8 @@ BASE_COLUMNS = (
     "batch_id", "individual_uuid", "first_name", "last_name", "dob", "decision", "validation_notes",
 )
 EDITABLE_COLUMNS = {"decision", "validation_notes"}
+# Written by the upload itself, so no configured column may target them.
+RESERVED_JSON_EXT_KEYS = ("validation_status", "last_verified_date")
 
 
 def normalise_header(value):
@@ -104,7 +106,7 @@ def validate_individual_columns(columns, display_fields=None):
                 raise ValidationError(f"Individual column {field_name} must be a non-empty string.")
         key, target = col["key"], col["target_individual_json_ext_key"]
         header = normalise_header(col["column_name"])
-        if key in keys or header in headers or target in targets or target == "validation_status":
+        if key in keys or header in headers or target in targets or target in RESERVED_JSON_EXT_KEYS:
             raise ValidationError("Individual workbook columns repeat or overwrite a reserved field.")
         keys.add(key)
         targets.add(target)
