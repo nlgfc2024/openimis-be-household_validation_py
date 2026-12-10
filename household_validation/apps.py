@@ -80,6 +80,28 @@ DISTRICT_VALIDATION_ROLE_RIGHTS = {
     ],
 }
 
+DEFAULT_WORKBOOK_COLUMN_LABELS = {
+    "form_number": "Form number",
+    "member_name": "Name",
+    "relationship": "Relationship to household head",
+    "member_dob": "Date of birth",
+    "primary_worker": "Primary worker",
+    "member_gender": "Gender",
+    "member_age": "Age",
+    "marital_status": "Marital status",
+    "fit_for_work": "Fit for work",
+    "pmt_score": "PMT score",
+    "validation_notes": "Validation notes",
+    "participant_status": "Participant status",
+    "household_status": "Household status",
+    "batch_id": "Batch ID",
+    "group_uuid": "Household ID",
+    "member_uuid": "Member ID",
+    "row_type": "Record type",
+    "project_id": "Project ID",
+    "household_wealth_quintile": "household_classification",
+}
+
 DEFAULT_CONFIG = {
     "gql_query_household_validation_rule_perms": [
         str(RIGHT_HOUSEHOLD_VALIDATION_QUERY_EXPORT),
@@ -159,6 +181,7 @@ DEFAULT_CONFIG = {
     # Programme codes allowed to collect KYC in household workbooks. Other
     # programme exports retain their existing shape unless opted in here.
     "kyc_workbook_programmes": [],
+    "workbook_column_labels": dict(DEFAULT_WORKBOOK_COLUMN_LABELS),
     # Complete per-programme Excel order: base names, display column_name,
     # and editable column key. Omitted programmes retain the legacy layout.
     "individual_workbook_column_order": {},
@@ -227,6 +250,7 @@ class HouseholdValidationConfig(AppConfig):
     individual_workbook_fields = None
     kyc_workbook_programmes = None
     individual_workbook_column_order = None
+    workbook_column_labels = None
     export_column_options_overrides = None
 
     @classmethod
@@ -234,10 +258,12 @@ class HouseholdValidationConfig(AppConfig):
         """
         Load config fields that match current AppConfig class fields.
         """
+        from household_validation.excel import validate_workbook_column_config
         from household_validation.programmes import (
             individual_workbook_fields, programme_rules, validate_workbook_column_orders,
         )
 
+        validate_workbook_column_config({**DEFAULT_CONFIG, **cfg})
         if "program_eligibility_rules" in cfg:
             programme_rules(cfg["program_eligibility_rules"])
         if "individual_workbook_fields" in cfg:
@@ -272,6 +298,7 @@ class HouseholdValidationConfig(AppConfig):
         from household_validation.programmes import (
             individual_workbook_fields, programme_rules, validate_workbook_column_orders,
         )
+        from household_validation.excel import validate_workbook_column_config
 
         saved = instance._cfg
         if not isinstance(saved, dict):
@@ -282,6 +309,7 @@ class HouseholdValidationConfig(AppConfig):
             individual_workbook_fields(config["individual_workbook_fields"])
             kyc_workbook_programmes(config["kyc_workbook_programmes"])
             validate_workbook_column_orders(config)
+            validate_workbook_column_config(config)
         except ValidationError as exc:
             raise ValidationError({"config": exc.messages}) from exc
 

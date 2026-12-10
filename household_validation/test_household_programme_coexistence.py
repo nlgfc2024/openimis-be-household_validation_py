@@ -37,6 +37,7 @@ from household_validation.services import (
     HouseholdValidationUploadService,
 )
 from household_validation.schema import Mutation, Query
+from household_validation.excel import EXCEL_COLUMNS, EXCEL_COLUMN_LABELS
 from household_validation.upload import VALIDATION_LIST_SHEET, parse_validation_workbook
 
 
@@ -111,6 +112,11 @@ class HouseholdProgrammeCoexistenceTests(TestCase):
         workbook = self.workbook(base64.b64decode(generated["fileBase64"]))
         sheet = workbook[VALIDATION_LIST_SHEET]
         headers = {cell.value: cell.column for cell in sheet[1]}
+        headers.update({
+            key: headers[EXCEL_COLUMN_LABELS.get(key, key)]
+            for key in EXCEL_COLUMNS
+            if EXCEL_COLUMN_LABELS.get(key, key) in headers
+        })
         return generated, workbook, headers
 
     def round_trip(self, code=None):
