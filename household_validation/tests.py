@@ -1626,7 +1626,11 @@ class PrimaryWorkerSelectionTest(TestCase):
         sheet = workbook[VALIDATION_LIST_SHEET]
         headers = [cell.value for cell in sheet[1]]
         self.assertEqual(sheet.max_row, 2)
-        self.assertEqual(sheet.cell(2, headers.index("member_uuid") + 1).value, str(self.worker.individual_id))
+        member_uuid_header = EXCEL_COLUMN_LABELS.get("member_uuid", "member_uuid")
+        self.assertEqual(
+            sheet.cell(2, headers.index(member_uuid_header) + 1).value,
+            str(self.worker.individual_id),
+        )
 
     def test_worker_requirement_does_not_accept_individual_flag_head_or_primary_recipient(self):
         service = _FakeSelectionService(self.households())
@@ -2059,7 +2063,7 @@ class CatchmentAndHotspotSelectionIntegrationTest(DjangoTestCase):
         )
         worksheet = workbook[VALIDATION_LIST_SHEET]
         headers = [cell.value for cell in worksheet[1]]
-        group_uuid_column = headers.index("group_uuid") + 1
+        group_uuid_column = headers.index(EXCEL_COLUMN_LABELS.get("group_uuid", "group_uuid")) + 1
         generated_group_ids = {
             str(row[group_uuid_column - 1].value)
             for row in worksheet.iter_rows(min_row=2)
@@ -5449,7 +5453,8 @@ class BusinessVerificationRulesTest(LegacyBusinessColumnsTestMixin, TestCase):
         worksheet = workbook[VALIDATION_LIST_SHEET]
         headers = [cell.value for cell in worksheet[1]]
         for column in ("participant_status", "household_status"):
-            cell = worksheet.cell(2, headers.index(column) + 1)
+            display_label = EXCEL_COLUMN_LABELS.get(column, column)
+            cell = worksheet.cell(2, headers.index(display_label) + 1)
             self.assertEqual(cell.data_type, "f")
             self.assertTrue(cell.protection.locked)
         self.assertEqual(workbook.calculation.calcMode, "auto")
