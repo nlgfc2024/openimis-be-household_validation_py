@@ -156,6 +156,7 @@ class HouseholdProgrammeCoexistenceTests(TestCase):
         self.assertEqual(self.group.json_ext["validation_status"], "VERIFIED")
         self.assertEqual(self.person.json_ext["validation_status"], "VERIFIED")
         self.assertTrue(self.membership.json_ext["primary_worker"])
+        self.assertIs(self.person.json_ext["primary_worker"], True)
         self.assertEqual(self.person.json_ext["unrelated"], "keep")
         if code != "PWP":
             self.assertEqual(self.person.json_ext[f"{code.lower()}_answer"], "Yes")

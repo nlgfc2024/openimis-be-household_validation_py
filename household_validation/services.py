@@ -1054,7 +1054,7 @@ class HouseholdValidationUploadService:
             GroupIndividual.objects.select_for_update().filter(
                 group=group,
                 is_deleted=False,
-            )
+            ).select_related("individual")
         )
         selected_members = [
             member
@@ -1243,10 +1243,21 @@ class HouseholdValidationUploadService:
                 group_individual,
                 uploaded_row.values.get("national_id"),
             )
+        worker_updated = False
+        if (
+            allow_participant_update
+            and uploaded_row.primary_worker is False
+            and self._primary_worker_changed(group_individual, False)
+        ):
+            # YES assignments are applied household-wide before processing
+            # rows. An explicit NO must also clear an old assignment when
+            # the file has no replacement YES; blank cells preserve it.
+            self._apply_primary_worker(group_individual, False)
+            worker_updated = True
         details_updated = False
         if allow_participant_update:
             details_updated = self._apply_member_details(group_individual, uploaded_row)
-            if details_updated:
+            if details_updated or worker_updated:
                 self._member_details_changed_group_ids.add(self._uploaded_group_key(uploaded_row))
         self._save_batch_row(
             batch=batch,
@@ -1263,6 +1274,7 @@ class HouseholdValidationUploadService:
                     uploaded_row.verified is not None
                     or national_id_updated
                     or details_updated
+                    or worker_updated
                 )
                 else HouseholdValidationBatchRow.Status.SKIPPED
             ),
@@ -1278,10 +1290,11 @@ class HouseholdValidationUploadService:
 
     @staticmethod
     def _primary_worker_changed(group_individual, primary_worker):
-        current_value = is_truthy(
-            (group_individual.json_ext or {}).get("primary_worker")
-        )
-        return current_value != primary_worker
+        membership_value = (group_individual.json_ext or {}).get("primary_worker")
+        individual_value = (group_individual.individual.json_ext or {}).get("primary_worker")
+        # Repair absent/stale individual mirrors even when the membership
+        # already has the selected worker. Persist JSON booleans on both.
+        return membership_value is not primary_worker or individual_value is not primary_worker
 
     @classmethod
     def _national_id_changed(cls, group_individual, national_id):
@@ -1344,13 +1357,33 @@ class HouseholdValidationUploadService:
     def _apply_primary_worker(self, group_individual, primary_worker):
         json_ext = dict(group_individual.json_ext or {})
         json_ext["primary_worker"] = primary_worker
-        GroupIndividualService(self.user).update(
-            {
+        individual = group_individual.individual
+        individual_json_ext = {**(individual.json_ext or {}), "primary_worker": primary_worker}
+        # Both service calls return failure dictionaries rather than always
+        # raising. Promote a failed result so neither half can commit alone.
+        with transaction.atomic():
+            result = GroupIndividualService(self.user).update({
                 "id": group_individual.id,
                 "group_id": group_individual.group_id,
                 "json_ext": json_ext,
-            }
-        )
+            })
+            self._require_primary_worker_save(result)
+            result = IndividualService(self.user).update({
+                "id": individual.id,
+                "json_ext": individual_json_ext,
+            })
+            self._require_primary_worker_save(result)
+        group_individual.json_ext = json_ext
+        individual.json_ext = individual_json_ext
+        # Row detail/ID updates must not merge a prefetched, pre-transfer
+        # individual JSON object and overwrite the newly saved worker flag.
+        self._group_cache.pop(str(group_individual.group_id), None)
+
+    @staticmethod
+    def _require_primary_worker_save(result):
+        if not isinstance(result, dict) or result.get("success") is not True:
+            detail = (result.get("detail") or result.get("message")) if isinstance(result, dict) else None
+            raise ValidationError(detail or "Unable to save the primary worker assignment.")
 
     def _apply_national_id(self, group_individual, national_id):
         individual = group_individual.individual

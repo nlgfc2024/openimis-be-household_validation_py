@@ -4268,17 +4268,24 @@ class UploadHardeningTest(TestCase):
         self.assertEqual(reject_mock.call_count, 2)
         apply_row_mock.assert_not_called()
 
+    @patch("household_validation.services.transaction.atomic", side_effect=lambda: nullcontext())
+    @patch("household_validation.services.IndividualService")
     @patch("household_validation.services.GroupIndividualService")
     def test_primary_worker_update_preserves_json_and_recipient_type(
         self,
         service_class_mock,
+        individual_service_mock,
+        atomic_mock,
     ):
         group_individual = SimpleNamespace(
             id="membership-1",
             group_id="group-1",
             recipient_type="SECONDARY",
             json_ext={"existing": "value"},
+            individual=SimpleNamespace(id="member-1", json_ext={"individual_key": "keep"}),
         )
+        service_class_mock.return_value.update.return_value = {"success": True}
+        individual_service_mock.return_value.update.return_value = {"success": True}
 
         service = HouseholdValidationUploadService()
         service._apply_primary_worker(group_individual, True)
@@ -4309,6 +4316,8 @@ class UploadHardeningTest(TestCase):
             ]
         )
         self.assertEqual(group_individual.recipient_type, "SECONDARY")
+        self.assertIs(group_individual.individual.json_ext["primary_worker"], False)
+        self.assertEqual(group_individual.individual.json_ext["individual_key"], "keep")
 
     @patch("household_validation.services.IndividualService")
     def test_national_id_update_preserves_individual_json(self, service_class_mock):
@@ -4497,16 +4506,19 @@ class UploadHardeningTest(TestCase):
         previous_worker = SimpleNamespace(
             individual_id="member-1",
             json_ext={"primary_worker": True},
+            individual=SimpleNamespace(json_ext={"primary_worker": True}),
         )
         selected_worker = SimpleNamespace(
             individual_id="member-2",
             json_ext={"primary_worker": False},
+            individual=SimpleNamespace(json_ext={"primary_worker": False}),
         )
         other_member = SimpleNamespace(
             individual_id="member-3",
-            json_ext={},
+            json_ext={"primary_worker": False},
+            individual=SimpleNamespace(json_ext={"primary_worker": False}),
         )
-        select_for_update_mock.return_value.filter.return_value = [
+        select_for_update_mock.return_value.filter.return_value.select_related.return_value = [
             previous_worker,
             selected_worker,
             other_member,
@@ -5559,10 +5571,13 @@ class PwpVerificationRulesTest(TestCase):
                         fixture._cell(sheet, column, row).value = "FORGED"
                 content = ValidationUploadParserTest()._workbook_bytes(workbook)
                 individuals = [SimpleNamespace(
-                    id=f"member-{n}", json_ext={"business_experience": "Yes", "business_period": 2},
+                    id=f"member-{n}", json_ext={
+                        "business_experience": "Yes", "business_period": 2, "primary_worker": False,
+                    },
                 ) for n in (1, 2)]
                 members = [SimpleNamespace(
                     individual_id=individual.id, individual=individual, is_deleted=False,
+                    json_ext={"primary_worker": False},
                 ) for individual in individuals]
                 group = SimpleNamespace(
                     id="group-1", json_ext={}, save=MagicMock(),
