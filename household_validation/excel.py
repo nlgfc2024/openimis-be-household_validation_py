@@ -1,5 +1,6 @@
 from io import BytesIO
 
+from django.core.exceptions import ValidationError
 from openpyxl import Workbook
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Font, PatternFill
@@ -8,6 +9,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from core.excel import add_list_validation, create_options_sheet, format_protected_worksheet
+from household_validation.apps import DEFAULT_WORKBOOK_COLUMN_LABELS, HouseholdValidationConfig
 from household_validation.identity import get_household_form_number
 from household_validation.verification import (
     PARTICIPANT_STATUS_COLUMN, HOUSEHOLD_STATUS_COLUMN, BUSINESS_REJECTION_CODE,
@@ -73,11 +75,95 @@ EXCEL_COLUMNS = [
     HOUSEHOLD_STATUS_COLUMN,
 ]
 
-# Keep the persisted/import key stable while presenting the requested name to
-# field staff in the validation workbook.
-EXCEL_COLUMN_LABELS = {
-    "household_wealth_quintile": "household_classification",
-}
+EXCEL_COLUMN_LABELS = DEFAULT_WORKBOOK_COLUMN_LABELS
+
+
+def get_workbook_column_labels():
+    return {
+        **EXCEL_COLUMN_LABELS,
+        **(HouseholdValidationConfig.workbook_column_labels or {}),
+    }
+
+
+def _normalize_header(value):
+    return " ".join(value.replace("_", " ").split()).casefold()
+
+
+def validate_workbook_column_config(config):
+    labels = config.get("workbook_column_labels", {})
+    if not isinstance(labels, dict):
+        raise ValidationError({"workbook_column_labels": "Must be an object."})
+
+    unknown_columns = {
+        column for column in labels
+        if not isinstance(column, str) or column not in EXCEL_COLUMN_LABELS
+    }
+    if unknown_columns:
+        raise ValidationError({
+            "workbook_column_labels": (
+                "Unknown column keys: " + ", ".join(sorted(map(str, unknown_columns)))
+            )
+        })
+
+    for column, label in labels.items():
+        if not isinstance(label, str) or not label.strip():
+            raise ValidationError({
+                "workbook_column_labels": f"Label for '{column}' must be a non-empty string."
+            })
+
+    resolved_labels = {**EXCEL_COLUMN_LABELS, **labels}
+    base_headers = {}
+    for column in EXCEL_COLUMNS:
+        for header in (
+            column,
+            EXCEL_COLUMN_LABELS.get(column, column),
+            resolved_labels.get(column, column),
+        ):
+            normalized = _normalize_header(header)
+            if normalized in base_headers and base_headers[normalized] != column:
+                raise ValidationError({
+                    "workbook_column_labels": (
+                        f"Labels for '{base_headers[normalized]}' and '{column}' must be unique."
+                    )
+                })
+            base_headers[normalized] = column
+
+    programme_columns = config.get("program_specific_export_columns", {})
+    if not isinstance(programme_columns, dict):
+        raise ValidationError({
+            "program_specific_export_columns": "Must be an object."
+        })
+
+    extra_headers = {}
+    for programme, columns in programme_columns.items():
+        if not isinstance(columns, list):
+            raise ValidationError({
+                "program_specific_export_columns": (
+                    f"Columns for '{programme}' must be a list."
+                )
+            })
+        for column in columns:
+            if not isinstance(column, dict):
+                continue
+            column_name = column.get("column_name")
+            if not isinstance(column_name, str) or not column_name.strip():
+                continue
+            normalized = _normalize_header(column_name)
+            if normalized in base_headers:
+                raise ValidationError({
+                    "program_specific_export_columns": (
+                        f"Extra column '{column_name}' for '{programme}' collides with "
+                        f"the standard '{base_headers[normalized]}' column."
+                    )
+                })
+            column_key = column.get("key")
+            if normalized in extra_headers and extra_headers[normalized][0] != column_key:
+                raise ValidationError({
+                    "program_specific_export_columns": (
+                        f"Extra column '{column_name}' is ambiguous across programmes."
+                    )
+                })
+            extra_headers[normalized] = (column_key, programme)
 
 # Display-only columns a programme may leave out of its workbook (rule key
 # excluded_export_columns). Leaving out "project" also leaves out project_id.
@@ -415,11 +501,12 @@ class ExcelValidationListExporter:
         return output.getvalue()
 
     def _write_header(self, worksheet):
+        labels = get_workbook_column_labels()
         for column_number, title in enumerate(self.columns, start=1):
             worksheet.cell(
                 row=1,
                 column=column_number,
-                value=EXCEL_COLUMN_LABELS.get(title, title),
+                value=labels.get(title, title),
             )
 
     def _write_rows(self, worksheet):

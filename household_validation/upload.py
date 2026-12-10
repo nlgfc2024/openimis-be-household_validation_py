@@ -15,6 +15,7 @@ from household_validation.excel import (
     EXCEL_COLUMN_LABELS,
     PROJECT_OPTIONS_SHEET,
     PROJECT_OPTIONS_HEADERS,
+    get_workbook_column_labels,
 )
 from household_validation.household_batches import resolve_household_batch
 from household_validation.identity import get_household_form_number
@@ -307,6 +308,10 @@ def _read_headers(worksheet, extra_columns):
     canonical.update({
         normalize(label): column
         for column, label in EXCEL_COLUMN_LABELS.items()
+    })
+    canonical.update({
+        normalize(label): column
+        for column, label in get_workbook_column_labels().items()
     })
     for column_name in extra_columns.values():
         canonical[normalize(column_name)] = column_name

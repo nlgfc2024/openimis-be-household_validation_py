@@ -273,11 +273,12 @@ The first `targetCount` eligible households are selected.
 
 ## Configuration
 
-The module exposes six primary configuration sections:
+The module exposes these primary configuration sections:
 
 ```text
 program_eligibility_rules
 program_specific_export_columns
+workbook_column_labels
 individual_workbook_fields
 individual_workbook_column_order
 export_column_options_overrides
@@ -911,6 +912,25 @@ Additional Excel columns can be configured per program using:
 ```text
 program_specific_export_columns
 ```
+
+Standard validation workbook headings can be overridden using
+`workbook_column_labels`, keyed by the stable internal column names. Any
+omitted keys retain their existing labels. The same effective labels are used
+when exporting and parsing workbooks, so uploaded workbooks match their
+configured headings. Previous default headings remain accepted for workbooks
+already issued before a label override:
+
+```json
+{
+  "workbook_column_labels": {
+    "member_name": "Participant full name"
+  }
+}
+```
+
+Labels must be non-empty and unique after normalization. Program-specific
+`column_name` values must not collide with standard headings or create an
+ambiguous extra-column heading.
 
 Example:
 
