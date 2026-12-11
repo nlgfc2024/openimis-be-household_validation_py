@@ -2439,6 +2439,18 @@ class ValidationUploadParserTest(LegacyBusinessColumnsTestMixin, TestCase):
         self.assertTrue(parsed.errors[0].startswith("Missing required columns:"))
         self.assertIn("member_uuid", parsed.errors[0])
 
+    def test_parse_validation_workbook_reports_a_missing_batch_id_column(self):
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = VALIDATION_LIST_SHEET
+        worksheet.append(["group_uuid", "member_uuid"])
+        worksheet.append(["group-1", "member-1"])
+
+        parsed = parse_validation_workbook(self._workbook_bytes(workbook))
+
+        self.assertEqual(parsed.rows, [])
+        self.assertEqual(parsed.errors, ["Missing required columns: batch_id"])
+
     def test_parse_validation_workbook_preserves_primary_worker_no_and_blank(self):
         workbook = self._upload_workbook()
         worksheet = workbook[VALIDATION_LIST_SHEET]
@@ -5727,7 +5739,7 @@ class ProgrammeWorkbookOptionsTest(TestCase):
                 worksheet = ExcelValidationListExporter(
                     self._selection_result(primary_worker_index=1), "batch-1", prefill_primary_worker=prefill,
                 ).export_workbook()[VALIDATION_LIST_SHEET]
-                column = [cell.value for cell in worksheet[1]].index("primary_worker") + 1
+                column = [cell.value for cell in worksheet[1]].index(EXCEL_COLUMN_LABELS["primary_worker"]) + 1
                 self.assertEqual([worksheet.cell(row, column).value for row in (2, 3)], expected)
 
     def test_upload_accepts_a_workbook_without_the_programme_excluded_columns(self):
