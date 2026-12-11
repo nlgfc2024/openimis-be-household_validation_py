@@ -13,6 +13,7 @@ from individual.services import IndividualService
 
 from household_validation.identity import get_household_form_number
 from household_validation.models import HouseholdValidationBatch
+from household_validation.selection import is_truthy
 from household_validation.services import HouseholdValidationUploadService
 from household_validation.upload import UploadedValidationRow
 
@@ -62,8 +63,8 @@ class PrimaryWorkerPersistenceTests(TestCase):
         for index, value in enumerate(expected):
             self.members[index].refresh_from_db()
             self.people[index].refresh_from_db()
-            self.assertIs(self.members[index].json_ext["primary_worker"], value)
-            self.assertIs(self.people[index].json_ext["primary_worker"], value)
+            self.assertIs(is_truthy(self.members[index].json_ext.get("primary_worker")), value)
+            self.assertIs(is_truthy(self.people[index].json_ext.get("primary_worker")), value)
             self.assertEqual(self.members[index].json_ext["preserve_membership"], index)
             self.assertEqual(self.people[index].json_ext["preserve_individual"], index)
 
@@ -121,6 +122,59 @@ class PrimaryWorkerPersistenceTests(TestCase):
         self.people[0].refresh_from_db()
         self.assertIs(self.members[0].json_ext["primary_worker"], False)
         self.assertIs(self.people[0].json_ext["primary_worker"], False)
+
+    def test_no_on_unassigned_member_does_not_write_flags_or_history(self):
+        batch = HouseholdValidationBatch()
+        batch.save(user=self.actor)
+        for membership_flag, individual_flag in (
+            ({}, {}),
+            ({"primary_worker": False}, {}),
+            ({}, {"primary_worker": False}),
+            ({"primary_worker": None}, {"primary_worker": None}),
+            ({"primary_worker": "NO"}, {"primary_worker": 0}),
+        ):
+            with self.subTest(membership=membership_flag, individual=individual_flag):
+                GroupIndividual.objects.filter(pk=self.members[1].pk).update(json_ext=membership_flag)
+                Individual.objects.filter(pk=self.people[1].pk).update(json_ext=individual_flag)
+                self.members[1].refresh_from_db()
+                self.people[1].refresh_from_db()
+                self.service._group_cache.clear()
+                membership_history = self.members[1].history.count()
+                individual_history = self.people[1].history.count()
+                with patch.object(self.service, "_apply_primary_worker") as write:
+                    errors, updated = self.service._apply_row(
+                        self.row(1, False), batch, date.today(), datetime.now(), allow_participant_update=True,
+                    )
+                self.assertEqual(errors, [])
+                self.assertFalse(updated)
+                write.assert_not_called()
+                self.members[1].refresh_from_db()
+                self.people[1].refresh_from_db()
+                self.assertEqual(self.members[1].json_ext, membership_flag)
+                self.assertEqual(self.people[1].json_ext, individual_flag)
+                self.assertEqual(self.members[1].history.count(), membership_history)
+                self.assertEqual(self.people[1].history.count(), individual_history)
+                self.assertEqual(batch.rows.order_by("date_created").last().status, "SKIPPED")
+
+    def test_no_clears_truthy_flag_in_either_record(self):
+        batch = HouseholdValidationBatch()
+        batch.save(user=self.actor)
+        for membership_flag, individual_flag in (
+            ({}, {"primary_worker": "YES"}),
+            ({"primary_worker": 1}, {}),
+        ):
+            with self.subTest(membership=membership_flag, individual=individual_flag):
+                GroupIndividual.objects.filter(pk=self.members[1].pk).update(json_ext=membership_flag)
+                Individual.objects.filter(pk=self.people[1].pk).update(json_ext=individual_flag)
+                self.service._group_cache.clear()
+                errors, _ = self.service._apply_row(
+                    self.row(1, False), batch, date.today(), datetime.now(), allow_participant_update=True,
+                )
+                self.assertEqual(errors, [])
+                self.members[1].refresh_from_db()
+                self.people[1].refresh_from_db()
+                self.assertIs(self.members[1].json_ext["primary_worker"], False)
+                self.assertIs(self.people[1].json_ext["primary_worker"], False)
 
     def test_blank_answer_preserves_existing_worker_and_mirror(self):
         self.service._replace_primary_worker([self.row(0, True)])

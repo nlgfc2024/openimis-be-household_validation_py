@@ -1290,11 +1290,11 @@ class HouseholdValidationUploadService:
 
     @staticmethod
     def _primary_worker_changed(group_individual, primary_worker):
-        membership_value = (group_individual.json_ext or {}).get("primary_worker")
-        individual_value = (group_individual.individual.json_ext or {}).get("primary_worker")
-        # Repair absent/stale individual mirrors even when the membership
-        # already has the selected worker. Persist JSON booleans on both.
-        return membership_value is not primary_worker or individual_value is not primary_worker
+        membership_value = is_truthy((group_individual.json_ext or {}).get("primary_worker"))
+        individual_value = is_truthy((group_individual.individual.json_ext or {}).get("primary_worker"))
+        # A YES repairs a missing individual mirror. A NO only clears an
+        # existing truthy assignment, without materializing absent false flags.
+        return membership_value != primary_worker or individual_value != primary_worker
 
     @classmethod
     def _national_id_changed(cls, group_individual, national_id):

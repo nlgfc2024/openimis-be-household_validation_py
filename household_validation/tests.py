@@ -5474,6 +5474,7 @@ class BusinessVerificationRulesTest(LegacyBusinessColumnsTestMixin, TestCase):
                 individual = SimpleNamespace(id="member-1", json_ext={})
                 member = SimpleNamespace(
                     individual_id="member-1", individual=individual, is_deleted=False,
+                    json_ext={},
                 )
                 group = SimpleNamespace(
                     id="group-1", json_ext={}, save=MagicMock(),
