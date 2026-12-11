@@ -53,6 +53,7 @@ from household_validation.excel import (
     get_workbook_column_labels,
     build_rejected_households_workbook_bytes,
     build_upload_error_workbook_bytes,
+    excluded_export_columns,
 )
 from household_validation.gql_permissions import (
     HouseholdValidationPermissionError,
@@ -2437,6 +2438,18 @@ class ValidationUploadParserTest(LegacyBusinessColumnsTestMixin, TestCase):
         self.assertEqual(parsed.rows, [])
         self.assertTrue(parsed.errors[0].startswith("Missing required columns:"))
         self.assertIn("member_uuid", parsed.errors[0])
+
+    def test_parse_validation_workbook_reports_a_missing_batch_id_column(self):
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = VALIDATION_LIST_SHEET
+        worksheet.append(["group_uuid", "member_uuid"])
+        worksheet.append(["group-1", "member-1"])
+
+        parsed = parse_validation_workbook(self._workbook_bytes(workbook))
+
+        self.assertEqual(parsed.rows, [])
+        self.assertEqual(parsed.errors, ["Missing required columns: batch_id"])
 
     def test_parse_validation_workbook_preserves_primary_worker_no_and_blank(self):
         workbook = self._upload_workbook()
@@ -5667,3 +5680,104 @@ class _FakeRows:
 
     def order_by(self, *fields):
         return self.rows
+
+
+RMEP_EXCLUDED = ["relationship", "marital_status", "fit_for_work", "pmt_score", "project"]
+
+
+class ProgrammeWorkbookOptionsTest(TestCase):
+    """excluded_export_columns and prefill_primary_worker programme rule keys."""
+
+    def _exporter_test(self):
+        return ExcelValidationListExporterTest()
+
+    def _selection_result(self, primary_worker_index=None):
+        result = self._exporter_test()._selection_result(member_count=2)
+        if primary_worker_index is None:
+            return result
+        household = result.main[0].household
+        members = [
+            replace(member, primary_worker=index == primary_worker_index)
+            for index, member in enumerate(household.eligible_members, start=1)
+        ]
+        return SelectionResult(
+            main=[replace(result.main[0], household=replace(household, eligible_members=members))],
+            reserve=[],
+        )
+
+    def test_rule_keys_are_validated(self):
+        programme_rules({"RMEP": {"excluded_export_columns": RMEP_EXCLUDED, "prefill_primary_worker": True}})
+        for rule, message in (
+            ({"excluded_export_columns": ["national_id"]}, "not national_id"),
+            ({"excluded_export_columns": "relationship"}, "must be a list"),
+            ({"prefill_primary_worker": "yes"}, "must be a boolean"),
+        ):
+            with self.subTest(rule=rule), self.assertRaisesRegex(ValidationError, message):
+                programme_rules({"RMEP": rule})
+
+    def test_excluded_columns_are_left_out_with_the_project_id(self):
+        exporter = ExcelValidationListExporter(
+            self._selection_result(),
+            "batch-1",
+            projects=[SimpleNamespace(id="project-1", name="Road Works")],
+            excluded_columns=excluded_export_columns({"excluded_export_columns": RMEP_EXCLUDED}),
+        )
+        worksheet = load_workbook(BytesIO(exporter.export_bytes()))[VALIDATION_LIST_SHEET]
+
+        headers = [cell.value for cell in worksheet[1]]
+        for column in [*RMEP_EXCLUDED, "project_id"]:
+            self.assertNotIn(column, headers)
+        self.assertEqual(headers, [
+            EXCEL_COLUMN_LABELS.get(column, column)
+            for column in _all_columns([]) if column not in {*RMEP_EXCLUDED, "project_id"}
+        ])
+        self.assertEqual(worksheet.max_row, 3)
+
+    def test_primary_worker_is_prefilled_only_when_the_programme_asks(self):
+        for prefill, expected in ((True, ["YES", None]), (False, [None, None])):
+            with self.subTest(prefill=prefill):
+                worksheet = ExcelValidationListExporter(
+                    self._selection_result(primary_worker_index=1), "batch-1", prefill_primary_worker=prefill,
+                ).export_workbook()[VALIDATION_LIST_SHEET]
+                column = [cell.value for cell in worksheet[1]].index(EXCEL_COLUMN_LABELS["primary_worker"]) + 1
+                self.assertEqual([worksheet.cell(row, column).value for row in (2, 3)], expected)
+
+    def test_upload_accepts_a_workbook_without_the_programme_excluded_columns(self):
+        parser_test = ValidationUploadParserTest()
+        workbook = parser_test._upload_workbook()
+        worksheet = workbook[VALIDATION_LIST_SHEET]
+        for column in sorted(
+            (index for index, cell in enumerate(worksheet[1], start=1)
+             if cell.value in {*RMEP_EXCLUDED, "project_id"}),
+            reverse=True,
+        ):
+            worksheet.delete_cols(column)
+        content = parser_test._workbook_bytes(workbook)
+        rules = {"RMEP": {"excluded_export_columns": RMEP_EXCLUDED}, "PWP": {}}
+
+        with patch.object(HouseholdValidationConfig, "program_eligibility_rules", rules):
+            for code, expect_ok in (("RMEP", True), ("PWP", False)):
+                with self.subTest(code=code), patch(
+                    "household_validation.upload.resolve_household_batch",
+                    return_value=(None, SimpleNamespace(json_ext={"benefit_plan_code": code}, generated_at=True)),
+                ), patch("household_validation.upload._column_registry", return_value={}):
+                    parsed = parse_validation_workbook(content)
+                    if expect_ok:
+                        self.assertEqual(parsed.errors, [])
+                        self.assertEqual(parsed.rows[0].excluded_columns, excluded_export_columns(rules["RMEP"]))
+                    else:
+                        self.assertTrue(parsed.errors[0].startswith("Missing required columns"))
+
+    def test_structural_check_skips_excluded_columns(self):
+        individual = SimpleNamespace(json_ext={"form_number": "FORM-001"}, first_name="Ada", last_name="Worker", dob=None)
+        group_individual = SimpleNamespace(individual=individual, role="HEAD", group=SimpleNamespace(json_ext={}))
+        row = UploadedValidationRow(
+            row_number=2, values={"form_number": "FORM-001", "member_name": "Ada Worker", "relationship": None},
+            verified=None, primary_worker=None, validation_date=None, project_name=None, project_id=None, notes=None,
+        )
+
+        with patch("household_validation.upload.get_household_wealth_quintile", return_value=None), \
+                patch("household_validation.upload.get_household_form_number", return_value="FORM-001"):
+            self.assertTrue(any("relationship" in error for error in member_structural_errors(row, group_individual)))
+            excluded = replace(row, excluded_columns=frozenset({"relationship"}))
+            self.assertEqual(member_structural_errors(excluded, group_individual), [])

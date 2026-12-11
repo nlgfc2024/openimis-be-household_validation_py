@@ -25,6 +25,19 @@ def _json_ext_requirement(code, required):
             raise ValidationError(f"requires_json_ext values for {code} must be strings, numbers or booleans.")
 
 
+def _excluded_export_columns(code, columns):
+    from household_validation.excel import EXCLUDABLE_EXPORT_COLUMNS
+
+    if not isinstance(columns, list) or not all(isinstance(column, str) for column in columns):
+        raise ValidationError(f"excluded_export_columns for {code} must be a list of column names.")
+    unknown = sorted(set(columns) - set(EXCLUDABLE_EXPORT_COLUMNS))
+    if unknown:
+        raise ValidationError(
+            f"excluded_export_columns for {code} can only list {', '.join(EXCLUDABLE_EXPORT_COLUMNS)}; "
+            f"not {', '.join(unknown)}."
+        )
+
+
 def json_ext_requirement_q(rule):
     """The rule's requires_json_ext as a filter on Individual (json_ext contains every key and value)."""
     required = rule.get("requires_json_ext")
@@ -52,6 +65,10 @@ def programme_rules(rules):
             raise ValidationError(
                 f"require_primary_worker_national_id for {code} must be a boolean."
             )
+        if "prefill_primary_worker" in rule and not isinstance(rule["prefill_primary_worker"], bool):
+            raise ValidationError(f"prefill_primary_worker for {code} must be a boolean.")
+        if "excluded_export_columns" in rule:
+            _excluded_export_columns(code, rule["excluded_export_columns"])
         subject = rule.get("subject", HOUSEHOLD)
         if subject not in (HOUSEHOLD, INDIVIDUAL):
             raise ValidationError(f"Unsupported validation subject for {code}: {subject}")

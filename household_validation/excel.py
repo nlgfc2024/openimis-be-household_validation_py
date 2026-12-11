@@ -165,6 +165,25 @@ def validate_workbook_column_config(config):
                 })
             extra_headers[normalized] = (column_key, programme)
 
+# Display-only columns a programme may leave out of its workbook (rule key
+# excluded_export_columns). Leaving out "project" also leaves out project_id.
+EXCLUDABLE_EXPORT_COLUMNS = (
+    "relationship",
+    "marital_status",
+    "disability",
+    "fit_for_work",
+    "pmt_score",
+    "project",
+)
+
+
+def excluded_export_columns(rule):
+    excluded = set((rule or {}).get("excluded_export_columns") or [])
+    if "project" in excluded:
+        excluded.add("project_id")
+    return frozenset(excluded)
+
+
 PROJECT_OPTIONS_SHEET = "Project Options"
 PROJECT_OPTIONS_HEADERS = ["project_id", "project", "project_label"]
 EMPTY_DROPDOWN_RANGE = f"'{PROJECT_OPTIONS_SHEET}'!$D$2"
@@ -401,6 +420,8 @@ class ExcelValidationListExporter:
         require_primary_worker_national_id=False,
         payment_providers=None,
         kyc_enabled=False,
+        excluded_columns=frozenset(),
+        prefill_primary_worker=False,
     ):
         self.selection_result = selection_result
         self.batch_id = batch_id
@@ -409,14 +430,19 @@ class ExcelValidationListExporter:
         self.require_primary_worker_national_id = require_primary_worker_national_id
         self.payment_providers = payment_providers or []
         self.kyc_enabled = kyc_enabled
+        self.prefill_primary_worker = prefill_primary_worker
         self._column_by_key = {col["key"]: col for col in self.additional_columns}
         base_columns = [column for column in EXCEL_COLUMNS if self.kyc_enabled or not column.startswith("kyc_")]
         insert_at = base_columns.index(EXTRA_COLUMNS_INSERT_AFTER) + 1
-        self.columns = (
-            base_columns[:insert_at]
-            + [col["column_name"] for col in self.additional_columns]
-            + base_columns[insert_at:]
-        )
+        self.columns = [
+            column
+            for column in (
+                base_columns[:insert_at]
+                + [col["column_name"] for col in self.additional_columns]
+                + base_columns[insert_at:]
+            )
+            if column not in excluded_columns
+        ]
         self._editable_columns = ({column for column in EDITABLE_COLUMNS if self.kyc_enabled or not column.startswith("kyc_")}) | {
             col["column_name"] for col in self.additional_columns
         }
@@ -461,7 +487,8 @@ class ExcelValidationListExporter:
         # but omit these internal fields from the field officer's visible sheet.
         # Row type remains visible so MAIN and RESERVE rows can be distinguished.
         for column in ("batch_id", "group_uuid", "member_uuid", "project_id"):
-            worksheet.column_dimensions[self._column_letter(column)].hidden = True
+            if column in self.columns:
+                worksheet.column_dimensions[self._column_letter(column)].hidden = True
         for selection in worksheet.sheet_view.selection:
             selection.activeCell = "E2"
             selection.sqref = "E2"
@@ -650,8 +677,9 @@ class ExcelValidationListExporter:
             "pmt_score": household.pmt_score,
             "household_wealth_quintile": household.wealth_quintile,
             # Field-validation inputs start fresh on every export, even when
-            # the individual already has stored answers from a previous visit.
-            "primary_worker": None,
+            # the individual already has stored answers from a previous visit,
+            # unless the programme takes the primary worker from its source.
+            "primary_worker": "YES" if self.prefill_primary_worker and member.primary_worker else None,
             "project": None,
             "project_id": None,
             "validation_notes": None,
@@ -660,7 +688,6 @@ class ExcelValidationListExporter:
     def _apply_validation(self, worksheet):
         max_row = max(worksheet.max_row, 2)
         primary_worker_col = self._column_letter("primary_worker")
-        project_col = self._column_letter("project")
 
         group_col = self._column_letter("group_uuid")
         groups = f"${group_col}$2:${group_col}${max_row}"
@@ -763,7 +790,8 @@ class ExcelValidationListExporter:
             )
 
         project_count = len([project for project in self.projects if self._project_name(project)])
-        if project_count:
+        if project_count and "project" in self.columns:
+            project_col = self._column_letter("project")
             project_options_range = (
                 f"'{PROJECT_OPTIONS_SHEET}'!$C$2:$C${project_count + 1}"
             )
