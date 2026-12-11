@@ -11,7 +11,7 @@ from household_validation.verification import INDIVIDUAL_DECISIONS
 
 HOUSEHOLD = "HOUSEHOLD"
 INDIVIDUAL = "INDIVIDUAL"
-INDIVIDUAL_RULE_KEYS = {"subject", "data_source", "requires_json_ext"}
+INDIVIDUAL_RULE_KEYS = {"subject", "data_source", "requires_json_ext", "priority_flag"}
 
 
 def _json_ext_requirement(code, required):
@@ -77,10 +77,14 @@ def programme_rules(rules):
         if subject == INDIVIDUAL:
             if set(rule) - INDIVIDUAL_RULE_KEYS:
                 raise ValidationError(
-                    f"Individual validation rule for {code} supports only subject, data_source and requires_json_ext."
+                    f"Individual validation rule for {code} supports only subject, data_source, requires_json_ext "
+                    "and priority_flag."
                 )
             if "requires_json_ext" in rule:
                 _json_ext_requirement(code, rule["requires_json_ext"])
+            flag = rule.get("priority_flag")
+            if "priority_flag" in rule and (not isinstance(flag, str) or not flag.strip()):
+                raise ValidationError(f"priority_flag for {code} must be a non-empty json_ext key.")
             source = rule.get("data_source", DEFAULT_DATA_SOURCE)
             if not isinstance(source, str) or not source.strip():
                 raise ValidationError(f"Individual validation data_source for {code} must be a non-empty string.")

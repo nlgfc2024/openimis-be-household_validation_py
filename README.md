@@ -477,7 +477,7 @@ The module logs warnings when retired configuration keys are detected.
 Add `"UMEP": {"subject": "INDIVIDUAL", "data_source": "ubr"}` to the
 existing `program_eligibility_rules`. Omitted subjects remain `HOUSEHOLD`; other
 subject values are rejected. Individual rules accept `subject`, an optional
-non-empty `data_source` and an optional `requires_json_ext` only. Set the source to the UMEP Phase's
+non-empty `data_source`, an optional `requires_json_ext` and an optional `priority_flag` only. Set the source to the UMEP Phase's
 `json_ext.data_source`; when omitted, both validation and enrolment default to
 `ubr`, including legacy missing, null and empty source tags. Surrounding whitespace
 in a configured individual source is stripped when read; case is preserved and
@@ -490,6 +490,11 @@ top-level key with exactly that string, number or boolean, e.g.
 `{"umep_2026_r1_desk_appraisal": "SHORTLISTED"}` for applicants the UMEP 2026-R1
 desk appraisal shortlisted (the appraisal's `shortlist.individual_field`). It is saved with the list, and upload rejects rows whose individual
 no longer matches it. Omitted, selection is unchanged.
+
+`priority_flag` names an individual `json_ext` key, e.g. `"business_experience"` for RMEP.
+Candidates whose value is truthy (`true`, `1`, `"Yes"`, `"Y"`, `"True"`, `"1"`) are selected
+before the others, so a target fills with them first; each part keeps primary-key order and
+counts are unchanged. Omitted, selection is unchanged.
 
 The source-rule names deliberately retain different matching contracts:
 household `requires_data_source` is an optional member eligibility requirement,
