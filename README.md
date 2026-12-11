@@ -1193,7 +1193,18 @@ If any row in a household has invalid upload data, including a Project assigned
 to someone other than its Primary Worker, the household is rejected rather than
 partially applied.
 
-Primary Worker updates are applied atomically for verified households.
+Primary Worker assignments are saved to both `GroupIndividual.json_ext.primary_worker`
+and `Individual.json_ext.primary_worker` as JSON booleans. The membership remains
+the authoritative assignment used by enrolment and KYC. A single workbook YES
+clears both flags on the other active members before selecting the worker,
+including members omitted from the workbook. Re-uploading an existing selection
+repairs missing or stale individual flags for the selected worker. Explicit NO
+answers clear both flags only when either is truthy; absent or false flags are
+left unchanged, avoiding unnecessary writes and history rows. Blank answers
+preserve the assignment unless a valid replacement is selected.
+Rejected/invalid households and dry runs do not change either flag. A failed
+service result raises an error so the transaction rolls back both assignments.
+Existing unrelated JSON fields and membership roles/recipient types are preserved.
 
 ---
 
