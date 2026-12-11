@@ -184,6 +184,9 @@ def parse_validation_workbook(file_or_bytes, user=None):
         headers = _read_headers(worksheet, extra_columns)
     except ValueError as exc:
         return WorkbookParseResult(errors=[str(exc)])
+    # The batch gives the programme's column rules, so batch_id can't be one of its excluded columns
+    if "batch_id" not in headers:
+        return WorkbookParseResult(errors=["Missing required columns: batch_id"])
     batch_ids = (
         cells[headers["batch_id"] - 1]
         for cells in worksheet.iter_rows(min_row=2, values_only=True)
